@@ -59,7 +59,7 @@
 | API | `collection://2cb2dbee-5080-830c-b74b-077dab781aca` | `Name` | 一個 API 種類一列（`00 通用約定`、`Agents：…`、`Runs：…`、`常駐容器`、`下游 API key 與用量`、`Agent 設定與對外能力`、`MCP Keys`、`Gateway：/internal/*…`）；每支端點是種類頁面裡的 h3 toggle（用途／Request／Response／注意事項） |
 | 背景任務＆Redis | `collection://b5d2dbee-5080-83bf-a331-0740b246ba16` | `Name` | Agent 發布流程、Agent 執行流程、常駐容器生命週期與排程、Celery 佇列與任務、Redis 用法總覽（一個主題一列） |
 | PostgreSQL設計 | `collection://b9f2dbee-5080-83ac-a0ac-070a9c8c89f4` | `Name` | 一張表一列（標題就是表名），另有 `00 總覽`（ER 圖、全部外鍵、全部索引） |
-| 部署與架構 | `collection://59d2dbee-5080-8244-9118-8755e00bf47b` | `Name` | 架構與部署主題一列；目前有「Agent 映像規格與容器隔離」 |
+| 部署與架構 | `collection://59d2dbee-5080-8244-9118-8755e00bf47b` | `Name` | 架構與部署主題一列；目前有「Agent 映像規格與容器隔離」（Python SDK 寫法）、「容器約定：任何語言都能做成單位」（`specs/runtime.md`） |
 | 問題 | `collection://55d2dbee-5080-826e-9846-87f5f0809953` | `Name` | 設計問答與決策紀錄，標題用問句 |
 
 ### 系統開發
