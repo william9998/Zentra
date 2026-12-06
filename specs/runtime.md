@@ -19,7 +19,7 @@ image 的 `ENTRYPOINT` / `CMD` 會被平台覆蓋，寫了也沒用。其他限�
 
 ## 2. 三種模式
 
-平台只給下表的 `ZENTRA_*` env，**多一個少一個都不會發生**；不要期待別的變數。除此之外只會有 image 自己的 `ENV`（`PATH`、`HOME`…）、`HOSTNAME`，k3s 模式還有關不掉的 `KUBERNETES_SERVICE_*` / `KUBERNETES_PORT*`，忽略即可（那個位址連不到）。所有呼叫都打 `ZENTRA_GATEWAY_URL`（例 `http://app:8000/internal`），`Authorization: Bearer <token>`，body 是 JSON。
+平台只給下表的 `ZENTRA_*` env，**多一個少一個都不會發生**；不要期待別的變數。除此之外只會有 image 自己的 `ENV`（`PATH`、`HOME`…）、`HOSTNAME`，k3s 模式還有關不掉的 `KUBERNETES_SERVICE_*` / `KUBERNETES_PORT*`，忽略即可（那個位址連不到）。所有呼叫都打 `ZENTRA_GATEWAY_URL`（例 `http://app:8001/internal`；這個入口只有 `/internal/*`，平台的公開 API 從容器連不到），`Authorization: Bearer <token>`，body 是 JSON。
 
 | 模式 | 何時 | env | 做完 |
 |---|---|---|---|
@@ -70,6 +70,7 @@ GET {GATEWAY}/agents/{ZENTRA_AGENT_ID}/work    token = ZENTRA_CONTAINER_TOKEN
 ```
 
 - 最多掛 25 秒。`204` = 沒有工作，立刻再打；`200` = 一筆工作（見下）。
+- 有 `HOSTNAME` 就帶 `X-Zentra-Instance: <HOSTNAME 前 80 字>`。k3s 模式同一組容器共用一把 token，平台靠這個知道哪筆 Run 在哪個 Pod；不帶的話 Pod 死掉時，跑到一半的 Run 要等到逾時才會失敗。
 - 同時處理的 Run 不超過 `ZENTRA_MAX_CONCURRENT_RUNS`，滿了先不要取。
 - 取工作失敗（連線錯、`5xx`）→ 等 1 到 2 秒重試，**不要退出**：平台不會自動把退出的容器拉回來，要等 60 秒存活檢查。
 - 一筆 Run 出錯只回報那一筆，不要讓整個程式掛掉（同容器的其他 Run 會一起失敗）。

@@ -108,6 +108,12 @@ Dockerfile 不要宣告 `VOLUME`（會產生可寫匿名 volume，繞過唯讀�
 
 一個版本一個常駐容器，最多同時 `SANDBOX_RUNS_PER_CONTAINER`（50）筆 Run 共用：不要用全域變數存單筆 Run 資料、不要在 `async def` 裡做阻塞呼叫。
 
+`SANDBOX_DRIVER=k3s`（`deploy/k3s/README.md`）時，上表照樣適用，差別是：
+
+- 一個版本是**一組**容器，0 到 `K3S_MAX_REPLICAS`（3）個，由 KEDA 依「排隊 + 執行中的 Run 數 ÷ 每個容器的名額」增減，閒置 `CONTAINER_IDLE_TIMEOUT_SECONDS` 縮到 0。
+- 網路只靠 NetworkPolicy 一層（只准連 app 的 `:8001`）；`/workspace` 可以執行檔案。
+- 容器要監聽 `:8080/healthz`，k3s 靠它判斷要不要換掉容器（`specs/runtime.md`）。
+
 ## 發布與版本
 
 `docker push localhost:6000/<agent 名>:<semver>` = 註冊。repository 是 Agent 名（只能一層，不存在就自動建立），tag 是版號；`latest` 等不符合的 tag 會被略過。也可以用外部 registry 的 digest 呼叫 `POST /v1/agents/{id}/versions`。內部 registry 只綁 `127.0.0.1:6000`，只能本機 push。
@@ -139,6 +145,7 @@ worker finalize → SUCCEEDED / FAILED、撤銷 token、inflight-1
 - 只有 worker 決定 Run 終態；每次轉狀態與 `run.status` 事件同一個交易寫入。
 - 全滿時 Run 留在佇列排隊（`SCHEDULING`），排隊時間不計入逾時；超過 `RUN_QUEUE_TIMEOUT_SECONDS` → `SANDBOX_TIMEOUT`。
 - 60 秒排程：收逾時的 Run、補派卡在 `QUEUED` 超過 30 秒的 Run、回收閒置超過 `CONTAINER_IDLE_TIMEOUT_SECONDS` 的容器、存活檢查（死掉自動重啟，10 分鐘內第 4 次放棄 → 新 Run 回 `AGENT_NOT_RUNNING`，Console 手動重啟可恢復）。
+- **k3s 模式**：worker 不看容量，工作一律 LPUSH 進佇列，由 KEDA 開容器來取（從 0 開始時第一筆要等容器起來）。存活檢查改成讀 k3s 的 Pod 狀態：寫 Console 用的快照、Pod 死掉時把它手上跑到一半的 Run 收成 `SANDBOX_ERROR`（靠 `runs.sandbox_id`）、整組一直重啟起不來就放棄（同上，`AGENT_NOT_RUNNING`）、token 不見了就重發並把 Pod 逐一換新。
 
 ## 常見錯誤
 

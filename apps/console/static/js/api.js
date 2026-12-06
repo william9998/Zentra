@@ -59,6 +59,7 @@ export const ERROR_CODE = Object.freeze({
   EGRESS_FAILED: 'EGRESS_FAILED',
   USER_CODE_ERROR: 'USER_CODE_ERROR',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
+  AGENT_NOT_RUNNING: 'AGENT_NOT_RUNNING',
 });
 
 function errorField(details) {

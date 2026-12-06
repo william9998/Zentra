@@ -10,6 +10,7 @@ from apps.api.errors import ZentraError, internal_error_handler, validation_erro
 from apps.api.routers import agents, internal, mcp_keys, runs
 from apps.api.services import work
 from apps.api.mcp import mount_mcp
+from apps.api.portsplit import PortSplitMiddleware
 from apps.api.static import mount_console
 
 settings = get_settings()
@@ -37,6 +38,9 @@ app = FastAPI(
     lifespan=lifespan,
     description="Agent 平台。每個 Agent 天生有 REST 門面，並可被勾選進單一 MCP 接口 /mcp（P3）。",
 )
+# 兩個入口各自只服務該服務的路徑：容器只連得到 /internal/*（apps/api/portsplit.py）
+app.add_middleware(PortSplitMiddleware, gateway_port=settings.gateway_port,
+                   sandbox_subnet=settings.sandbox_subnet)
 app.add_exception_handler(ZentraError, zentra_error_handler)
 app.add_exception_handler(RequestValidationError, validation_error_handler)
 app.add_exception_handler(Exception, internal_error_handler)

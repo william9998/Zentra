@@ -11,7 +11,8 @@ spec:
   podSelector: {}
   policyTypes: ["Ingress", "Egress"]
 ---
-# 2. 只准連出到 app（主機的 :8000，在 VM 裡是 192.168.5.2）。
+# 2. 只准連出到 app 的容器入口（主機的 :8001，只有 /internal/*；在 VM 裡是 192.168.5.2）。
+#    :8000（/v1、Console）刻意不放：那裡沒有平台層認證。
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -24,4 +25,4 @@ spec:
   - to:
     - ipBlock: { cidr: 192.168.5.2/32 }
     ports:
-    - { protocol: TCP, port: 8000 }
+    - { protocol: TCP, port: 8001 }

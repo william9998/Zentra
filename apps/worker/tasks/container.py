@@ -641,6 +641,13 @@ def _check_k3s(redis: Redis, manager: SandboxManager) -> dict:
             # 這裡不自動搬：那個 Docker 容器可能還活著，兩邊會搶同一條佇列。
             log.warning("k3s check: container %s was started by the docker driver; stop it first", row.id)
             continue
+        if not containertoken.container_has_token_sync(redis, row.id):
+            # token 不見了（Redis 清空、時鐘跳）：Pod 取工作與 KEDA 問數量都會一直 401。
+            # 重發一把並重新套用，k3s 會把 Pod 逐一換成拿新 token 的。
+            log.warning("k3s check: container %s lost its token; issuing a new one", row.id)
+            containertoken.revoke_container_sync(redis, row.id)
+            handled[str(row.id)] = "NEW_TOKEN:" + start_container(redis, manager, row.id)
+            continue
         try:
             status = driver.resident_status(row.container_id)
         except Exception as exc:                  # noqa: BLE001 —— 問不到 k3s 就當成沒事，下一輪再看

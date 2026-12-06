@@ -188,7 +188,8 @@ async def _k3s_snapshots(redis: Redis, agent_id, rows) -> dict[str, dict]:
         snapshot = json.loads(value)
         snapshots[str(row.id)] = snapshot
         observed = datetime.fromisoformat(snapshot["observed_at"]) if snapshot.get("observed_at") else None
-        if observed is None or (now - observed).total_seconds() > container_service.SNAPSHOT_REFRESH_SECONDS:
+        # abs()：時鐘往前跳過的話，快照時間會在「未來」，不當成新的就永遠不會再更新
+        if observed is None or abs((now - observed).total_seconds()) > container_service.SNAPSHOT_REFRESH_SECONDS:
             stale = True
     if stale and await redis.set(container_service.snapshot_refresh_key(agent_id), "1",
                                  nx=True, ex=container_service.SNAPSHOT_REFRESH_SECONDS):

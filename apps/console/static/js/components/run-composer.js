@@ -198,7 +198,11 @@ export function mount(root, props) {
     } catch (error) {
       setBusy(false);
       if (!(error instanceof ApiError)) throw error;
-      const box = createErrorBox(error, { hint: '請依錯誤內容修正 input 或重新載入版本。' });
+      // 版本被放弃（一直起不來）時 input 沒有錯，叫使用者改 input 只會誤導
+      const hint = error.code === ERROR_CODE.AGENT_NOT_RUNNING
+        ? '這個版本的容器一直起不來，平台已經放棄它。修好之後到 Agent 頁的容器卡按「重啟」，或改選其他版本。'
+        : '請依錯誤內容修正 input 或重新載入版本。';
+      const box = createErrorBox(error, { hint });
       if (error.runId) {
         const link = el('a', 'btn-secondary', '前往 Run 觀測');
         link.href = '/console/runs/' + encodeURIComponent(error.runId);
