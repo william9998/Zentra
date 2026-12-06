@@ -1,0 +1,53 @@
+# Application 的對外入口：Traefik，只看 zentra-apps 裡、ingressClass = zentra 的 Ingress。
+# 由 k3s 內建的 helm-controller 安裝（安裝 k3s 時關掉了 k3s 自帶的 Traefik，這是平台自己的一份）。
+#
+# hostNetwork：直接聽 VM 的 :18080，Lima 才轉得到主機的 127.0.0.1:18080（lima.yaml）。
+# 網址 http://<app 名>.apps.localhost:18080 —— *.localhost 在瀏覽器與 curl 都直接指回本機，不用設 DNS。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: zentra-ingress
+---
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: zentra-traefik
+  namespace: kube-system
+spec:
+  repo: https://traefik.github.io/charts
+  chart: traefik
+  version: "33.2.1"
+  targetNamespace: zentra-ingress
+  valuesContent: |-
+    hostNetwork: true
+    # hostNetwork 下新舊 Pod 會搶同一個 port，所以先收舊的再起新的。
+    updateStrategy:
+      type: RollingUpdate
+      rollingUpdate: { maxUnavailable: 1, maxSurge: 0 }
+    ports:
+      web:
+        port: 18080
+        expose: { default: false }
+      websecure:
+        port: 18443
+        expose: { default: false }
+      traefik:
+        port: 18081
+      metrics:
+        port: 18082
+    # 入口直接聽節點的 port，不需要 Service。
+    service:
+      enabled: false
+    ingressClass:
+      enabled: true
+      isDefaultClass: false
+      name: zentra
+    providers:
+      kubernetesCRD:
+        enabled: false
+      kubernetesIngress:
+        enabled: true
+        namespaces: ["zentra-apps"]
+    logs:
+      access:
+        enabled: true

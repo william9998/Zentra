@@ -47,14 +47,20 @@ docker compose exec -T app python -m apps.api.migrations
 | `agent_secrets` | 機密 | `(agent_id, name)`，Fernet |
 | `agent_egress_rules` | 白名單 | UNIQUE `(agent_id, host)`；`auth_secret_name` / `auth_header` 成對 |
 | `agent_email_sender` | 寄件者 | port ∈ 25 / 465 / 587；收件人 1–10；沒有密碼欄位 |
+| `applications` | Application（`specs/application.md`） | `name` 唯一、DNS label（≤ 30）；`type` ∈ api / mcp / agent；`spec` = 下一次部署用的設定；`live_revision_id` 線上版本；`deleting_at` 非 NULL = 刪除中 |
+| `application_revisions` | image digest + spec 的不可變組合 | `number` 每個 Application 從 1 起；UNIQUE `(application_id, image_digest, spec_hash)` 同組合重用；`platforms` image 支援的平台 |
+| `application_deployments` | 一次部署 | `status` ∈ PENDING / IN_PROGRESS / SUCCEEDED / FAILED / SUPERSEDED；同 Application 同時最多一筆 IN_PROGRESS（worker 保證）；partial unique `(application_id, idempotency_key)`；`request_hash` 判斷同 key 是否同內容；`requested_image` 呼叫端原本送的（可能是 tag） |
+| `registry_credentials` | 一個 registry 主機的唯讀憑證 | `host` 唯一（`docker.io` 已正規化）；`ciphertext` 用 `ZENTRA_REGISTRY_SECRET_KEY`（不是 `ZENTRA_SECRET_KEY`）加密；`last_four` 給畫面 |
 
-Fernet 密文（`agent_secrets`、`agent_llm_credentials`）用 `ZENTRA_SECRET_KEY`，換掉就全部解不開；key 類只存雜湊。
+Fernet 密文（`agent_secrets`、`agent_llm_credentials`）用 `ZENTRA_SECRET_KEY`，`registry_credentials` 用 `ZENTRA_REGISTRY_SECRET_KEY`，換掉就全部解不開；key 類只存雜湊。worker 只拿得到後者（compose 對 worker 清空前者與 LLM 金鑰）。
 
 ### 外鍵
 
 | 子 → 父 | ON DELETE |
 |---|---|
 | 所有 `agent_*.agent_id`、`egress_calls.agent_id`、`mcp_key_agents.*` | CASCADE |
+| `application_revisions` / `application_deployments` 的 `application_id`、`application_deployments.revision_id` | CASCADE |
+| `applications.live_revision_id`、`application_deployments.previous_revision_id` | SET NULL |
 | `runs.agent_id`、`runs.agent_version_id`、`agent_containers.agent_version_id` | NO ACTION |
 | `runs.api_key_id` / `mcp_key_id` / `container_id`、`egress_calls.rule_id` | SET NULL |
 | `run_events` / `llm_calls` / `egress_calls` 的 `run_id` | CASCADE |
@@ -79,6 +85,7 @@ Fernet 密文（`agent_secrets`、`agent_llm_credentials`）用 `ZENTRA_SECRET_K
 | `agent_work:{agent_id}:{version_id}` | List | 無 | 常駐容器工作佇列（一個版本一條，LPUSH / BRPOP） | `services/work.py` |
 | `k3s:resident:{uuid}` | String（JSON） | 180 秒 | k3s 模式一組常駐容器的 Pod 清單快照（含 `observed_at`）。worker 寫，api 只讀（api 沒有 kubeconfig） | `services/containers.py` |
 | `k3s:resident-refresh:{agent_id}` | String | 5 秒 | `SET NX`：Console 查容器時，同一個 Agent 5 秒內只派一次快照更新 | `services/containers.py` |
+| `app_deploy:{deployment_id}` | String | 上線上限 + 300 秒 | 「有一個任務正在處理這筆部署」，值是 Celery task id；同一筆被派好幾次時只有一個做 | `apps/worker/tasks/applications.py` |
 | `sandbox:inflight` | Sorted Set | 2400 秒 | 一次性沙盒併發租約（1200 秒過期，上限 `SANDBOX_MAX_CONCURRENT`） | `apps/sandbox/manager.py` |
 | `q.run` / `q.build` | List | 無 | Celery 佇列 | `apps/worker/celery_app.py` |
 | `unacked*`、`_kombu.binding.*`、`celery-task-meta-*` | — | meta 1 天 | Celery / kombu 內部 | |

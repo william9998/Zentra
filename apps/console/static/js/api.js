@@ -60,6 +60,7 @@ export const ERROR_CODE = Object.freeze({
   USER_CODE_ERROR: 'USER_CODE_ERROR',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
   AGENT_NOT_RUNNING: 'AGENT_NOT_RUNNING',
+  DEPLOYMENT_FAILED: 'DEPLOYMENT_FAILED',
 });
 
 function errorField(details) {
@@ -125,6 +126,12 @@ async function req(path, options = {}) {
       body = await response.json();
     } catch (_) {
       body = null;
+    }
+    // 管理者 token 沒帶或過期（apps/api/auth.py）→ 去登入頁，登入後回來。
+    // 建 Run 的 401 是 Agent 自己的 API key，不是沒登入，呼叫端用 noLoginRedirect 關掉。
+    if (response.status === 401 && options.noLoginRedirect !== true
+        && body && body.error && body.error.code === ERROR_CODE.UNAUTHENTICATED) {
+      location.assign('/console/login?next=' + encodeURIComponent(location.pathname + location.search));
     }
     if (body && body.error) throw toApiError(body.error);
     throw toApiError({
@@ -854,11 +861,32 @@ export async function registerAgentVersion(agentId, body) {
 
 /** The body is deliberately closed over these three keys. No trigger/header discriminator is sent. */
 export async function createRun(agentId, body) {
-  return viewCreatedRun(await req('/agents/' + encodeURIComponent(agentId) + '/runs', jsonPost({
-    version: body.version,
-    entrypoint: body.entrypoint,
-    input: body.input,
-  })));
+  return viewCreatedRun(await req('/agents/' + encodeURIComponent(agentId) + '/runs', {
+    ...jsonPost({
+      version: body.version,
+      entrypoint: body.entrypoint,
+      input: body.input,
+    }),
+    noLoginRedirect: true,
+  }));
+}
+
+// ---- 登入（apps/api/auth.py）----
+
+function viewSession(raw) {
+  return { authRequired: raw.auth_required === true, authenticated: raw.authenticated === true };
+}
+
+export async function getSession() {
+  return viewSession(await req('/session'));
+}
+
+export async function signIn(token) {
+  return viewSession(await req('/session', { ...jsonPost({ token }), noLoginRedirect: true }));
+}
+
+export async function signOut() {
+  await req('/session', { method: 'DELETE' });
 }
 
 /**

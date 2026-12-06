@@ -42,6 +42,9 @@ Optional. `cp .env.example .env`, edit, then `docker compose up -d` to apply. Ev
 | `ZENTRA_LLM_API_KEY` | (empty) | Platform-wide LLM key for agents without their own. Empty → LLM calls fail with `LLM_ERROR` |
 | `ZENTRA_LLM_BASE_URL` | OpenAI | Which LLM provider to call (any OpenAI-compatible endpoint) |
 | `ZENTRA_LLM_DEFAULT_MODEL` | `gpt-4o-mini` | Model used when an agent doesn't name one |
+| `ZENTRA_ADMIN_TOKEN` | (empty) | Admin token for `/v1` (CI: `Authorization: Bearer …`; Console: sign-in page). Empty → `/v1` is open to anyone who can reach port 8000 |
+| `ZENTRA_REGISTRY_SECRET_KEY` | (empty) | Encrypts credentials for private registries (GHCR, Docker Hub…). Needed only for private images. Not the same key as `ZENTRA_SECRET_KEY` |
+| `ZENTRA_KUBECONFIG_FILE` | (empty) | Worker's k3s kubeconfig (`deploy/k3s/kubeconfig.worker`). Needed for Applications ([specs/application.md](specs/application.md)) |
 | `ZENTRA_SECRET_KEY` | (empty) | Encrypts per-agent keys and secrets. Empty → the platform refuses to store them. **Losing it makes stored keys unreadable** |
 | `SANDBOX_RUNS_PER_CONTAINER` | 50 | Runs one container handles at once; they share 2 GB |
 | `RUN_QUEUE_TIMEOUT_SECONDS` | 3600 | Longest a run may wait in the queue before failing |

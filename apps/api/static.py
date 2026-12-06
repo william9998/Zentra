@@ -73,6 +73,11 @@ async def root() -> RedirectResponse:
     return RedirectResponse("/console/agents", status_code=307)
 
 
+@router.get("/console/login")
+async def console_login() -> FileResponse:
+    return await _page("login.html")
+
+
 @router.get("/console/agents")
 async def console_agents() -> FileResponse:
     return await _page("agents.html")

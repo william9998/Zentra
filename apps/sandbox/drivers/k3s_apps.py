@@ -1,0 +1,458 @@
+"""Application 在 k3s 上的樣子（specs/application.md）。只有 worker 用。
+
+一個 Application = 同名的一組 k3s 資源（名稱 `app-<name>`，namespace `zentra-apps`）：
+
+| 資源 | 用途 |
+|---|---|
+| Deployment | 跑使用者的 image；新版本先起來、通過健康檢查才收舊的 |
+| Service | 叢集內的固定位址（:80 → 容器的 port） |
+| Ingress | 對外網址 `<name>.<domain>`（`expose = public` 才有） |
+| NetworkPolicy `app-<name>-egress` | 使用者允許的連出網段（有規則才有；namespace 預設全擋） |
+
+## 安全基線（不管使用者怎麼設都一樣）
+
+- 非 root（uid 65534）、拿掉所有 capability、不能提權、seccomp `RuntimeDefault`
+- 根目錄唯讀，只有 `/tmp` 可寫
+- 沒有 k3s 憑證（`automountServiceAccountToken: false`）、沒有其他服務的環境變數
+- namespace 的 Pod Security `restricted` 再擋一次（driver 漏設時的第二道關）
+- 連出：namespace 預設全擋；使用者開的網段一律挖掉平台網段（`APPS_EGRESS_DENY_CIDRS` + 每個節點的 IP）
+- init container `netguard`：確認連不到平台（redis）才啟動使用者程式（k3s 套網路規則有約一秒空檔）
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import re
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from kubernetes import client as k8s
+from kubernetes import config as k8s_config
+from kubernetes.client.rest import ApiException
+
+log = logging.getLogger(__name__)
+
+MANAGED_LABEL = "zentra.io/managed"
+APP_LABEL = "zentra.io/app"
+DEPLOYMENT_LABEL = "zentra.io/deployment-id"
+REVISION_ANNOTATION = "zentra.io/revision"
+APP_CONTAINER = "app"
+NETGUARD_SECONDS = 60
+#: 連續重啟這麼多次就不等了，直接判失敗（多半是程式一啟動就掛）。
+MAX_RESTARTS_DURING_ROLLOUT = 3
+
+#: 這些狀態代表容器不會自己好起來。
+_FATAL_WAITING = {
+    "ImagePullBackOff": "拉不到 image",
+    "InvalidImageName": "image 名稱不合法",
+    "ErrImageNeverPull": "拉不到 image",
+    "CreateContainerConfigError": "容器設定有誤",
+    "CreateContainerError": "容器建立失敗",
+    "RunContainerError": "容器啟動失敗",
+}
+
+
+class RolloutFailed(Exception):
+    """新版本沒能上線。`stage` ∈ APPLY / ROLLOUT。"""
+
+    def __init__(self, message: str, *, stage: str, details: dict | None = None) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.details = details or {}
+
+
+@dataclass(frozen=True)
+class AppTarget:
+    """要部署的東西。driver 不讀 DB，worker 把需要的欄位交進來。"""
+
+    name: str
+    deployment_id: str
+    revision: int
+    image_ref: str
+    spec: dict[str, Any]
+    #: 私有 registry 的 pull secret 名稱（`ensure_pull_secret` 建的）。公開 image 是 None。
+    pull_secret: str | None = None
+
+
+def resource_name(app_name: str) -> str:
+    return f"app-{app_name}"
+
+
+def _host_port(address: str) -> tuple[str, int]:
+    host, _, port = address.rpartition(":")
+    return host, int(port)
+
+
+class K3sAppsDriver:
+    def __init__(
+        self,
+        *,
+        kubeconfig: str,
+        namespace: str,
+        domain: str,
+        ingress_class: str,
+        isolation_probe: str,
+        netguard_image: str,
+        deny_cidrs: list[str],
+    ) -> None:
+        api_client = k8s_config.new_client_from_config(config_file=kubeconfig)
+        self.core = k8s.CoreV1Api(api_client)
+        self.apps = k8s.AppsV1Api(api_client)
+        self.net = k8s.NetworkingV1Api(api_client)
+        self.namespace = namespace
+        self.domain = domain
+        self.ingress_class = ingress_class
+        self._probe = _host_port(isolation_probe)
+        self._netguard_image = netguard_image
+        self._deny = [ipaddress.IPv4Network(cidr) for cidr in deny_cidrs]
+
+    # ── 產生資源 ───────────────────────────────────────────────────────
+
+    def _labels(self, target: AppTarget) -> dict[str, str]:
+        return {MANAGED_LABEL: "true", APP_LABEL: target.name}
+
+    def render_deployment(self, target: AppTarget, *, timeout_seconds: int) -> dict[str, Any]:
+        """同一個 target 一定產生同一份 Pod 範本：退回舊版時 k3s 會直接沿用舊版那組 Pod。"""
+        spec = target.spec
+        name = resource_name(target.name)
+        limits = spec["resources"]
+        cpu_request = "50m"
+        locked_down = {
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "runAsNonRoot": True,
+            "runAsUser": 65534,
+            "runAsGroup": 65534,
+            "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
+        }
+        probe: dict[str, Any] = (
+            {"httpGet": {"path": spec["health_path"], "port": "http"}} if spec.get("health_path")
+            else {"tcpSocket": {"port": "http"}})
+        probe["timeoutSeconds"] = 3
+        probe_host, probe_port = self._probe
+        app = {
+            "name": APP_CONTAINER,
+            "image": target.image_ref,
+            "imagePullPolicy": "IfNotPresent",
+            "ports": [{"name": "http", "containerPort": spec["port"], "protocol": "TCP"}],
+            "env": [{"name": k, "value": v} for k, v in sorted(spec.get("env", {}).items())],
+            "resources": {
+                "limits": {"cpu": limits["cpu"], "memory": limits["memory"]},
+                # 記憶體要多少就先保留多少，避免節點超賣後隨機被殺。
+                "requests": {"cpu": cpu_request, "memory": limits["memory"]},
+            },
+            "securityContext": locked_down,
+            # 啟動最多給 120 秒；之後每 10 秒一次，連續 3 次失敗就重啟容器。
+            "startupProbe": {**probe, "periodSeconds": 2, "failureThreshold": 60},
+            "readinessProbe": {**probe, "periodSeconds": 5, "failureThreshold": 3},
+            "livenessProbe": {**probe, "periodSeconds": 10, "failureThreshold": 3},
+            # 換版時舊容器先等 5 秒才收到 SIGTERM：入口要一兩秒才知道它下線了，
+            # 這段時間進來的請求還會送到它。實測不等的話換版那一刻會有 502。
+            # 用 k3s 內建的 sleep，不靠 image 裡有沒有 sleep 指令。
+            "lifecycle": {"preStop": {"sleep": {"seconds": 5}}},
+            "volumeMounts": [{"name": "tmp", "mountPath": "/tmp"}],
+        }
+        netguard = {
+            "name": "netguard",
+            "image": self._netguard_image,
+            "imagePullPolicy": "IfNotPresent",
+            "command": ["sh", "-c", (
+                f"i=0; until ! nc -z -w 2 {probe_host} {probe_port}; "
+                f"do i=$((i+1)); [ $i -ge {NETGUARD_SECONDS * 2} ] && "
+                "{ echo 'netguard: network isolation is not in effect' >&2; exit 1; }; sleep 0.5; done"
+            )],
+            "resources": {"limits": {"memory": "16Mi", "cpu": "100m"}, "requests": {"memory": "8Mi", "cpu": "10m"}},
+            "securityContext": locked_down,
+        }
+        labels = self._labels(target)
+        return {
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": name, "namespace": self.namespace, "labels": labels},
+            "spec": {
+                "replicas": spec["replicas"],
+                "selector": {"matchLabels": {APP_LABEL: target.name}},
+                # 新的先起來、通過健康檢查，才收舊的：新版壞掉時舊版一直在服務。
+                "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}},
+                "progressDeadlineSeconds": timeout_seconds,
+                "revisionHistoryLimit": 5,
+                "template": {
+                    "metadata": {
+                        "labels": {**labels, DEPLOYMENT_LABEL: target.deployment_id},
+                        "annotations": {REVISION_ANNOTATION: str(target.revision)},
+                    },
+                    "spec": {
+                        "automountServiceAccountToken": False,
+                        "enableServiceLinks": False,
+                        "terminationGracePeriodSeconds": 30,
+                        "securityContext": {
+                            "runAsNonRoot": True, "runAsUser": 65534, "runAsGroup": 65534,
+                            "seccompProfile": {"type": "RuntimeDefault"},
+                        },
+                        "initContainers": [netguard],
+                        "containers": [app],
+                        "imagePullSecrets": [{"name": target.pull_secret}] if target.pull_secret else [],
+                        "volumes": [{"name": "tmp", "emptyDir": {"sizeLimit": "256Mi"}}],
+                    },
+                },
+            },
+        }
+
+    def render_service(self, target: AppTarget) -> dict[str, Any]:
+        return {
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": resource_name(target.name), "namespace": self.namespace,
+                         "labels": self._labels(target)},
+            "spec": {
+                "type": "ClusterIP",
+                "selector": {APP_LABEL: target.name},
+                "ports": [{"name": "http", "port": 80, "targetPort": "http", "protocol": "TCP"}],
+            },
+        }
+
+    def host(self, app_name: str) -> str:
+        return f"{app_name}.{self.domain}"
+
+    def render_ingress(self, target: AppTarget) -> dict[str, Any]:
+        name = resource_name(target.name)
+        return {
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+            "metadata": {"name": name, "namespace": self.namespace, "labels": self._labels(target)},
+            "spec": {
+                "ingressClassName": self.ingress_class,
+                "rules": [{"host": self.host(target.name), "http": {"paths": [{
+                    "path": "/", "pathType": "Prefix",
+                    "backend": {"service": {"name": name, "port": {"number": 80}}},
+                }]}}],
+            },
+        }
+
+    def _node_networks(self) -> list[ipaddress.IPv4Network]:
+        """節點自己的 IP。k3s API（`10.43.0.1`）轉址後實際連到的是節點 IP:16443，
+        網路規則比對的是轉址後的位址 —— 只擋 Service 網段擋不住（實測連得到）。kubelet 也在節點 IP 上。"""
+        networks = []
+        for node in self.core.list_node().items:
+            for address in node.status.addresses or []:
+                if address.type in ("InternalIP", "ExternalIP"):
+                    try:
+                        networks.append(ipaddress.IPv4Network(f"{address.address}/32"))
+                    except ValueError:
+                        continue
+        return networks
+
+    def render_egress(self, target: AppTarget, *, extra_deny: list[ipaddress.IPv4Network] = ()) -> dict[str, Any] | None:
+        rules = target.spec.get("egress") or []
+        if not rules:
+            return None
+        deny = [*self._deny, *extra_deny]
+        egress: list[dict[str, Any]] = []
+        for rule in rules:
+            network = ipaddress.IPv4Network(rule["cidr"])
+            if any(network.subnet_of(d) for d in deny):
+                # 整條落在平台網段裡（API 擋得到的已經擋了；這裡是節點 IP 這種只有 k3s 知道的）。
+                log.warning("egress rule %s of app %s is inside a platform network; dropped", network, target.name)
+                continue
+            # 比平台網段大的規則（例 0.0.0.0/0）把平台那段挖掉。
+            excepted = [str(d) for d in deny if d.subnet_of(network)]
+            peer: dict[str, Any] = {"ipBlock": {"cidr": str(network)}}
+            if excepted:
+                peer["ipBlock"]["except"] = excepted
+            item: dict[str, Any] = {"to": [peer]}
+            if rule.get("ports"):
+                item["ports"] = [{"protocol": proto, "port": port}
+                                 for port in rule["ports"] for proto in ("TCP", "UDP")]
+            egress.append(item)
+        if not egress:
+            return None
+        # 有開任何連出就一起開 DNS（只到叢集的 CoreDNS），不然只能寫 IP。
+        egress.append({
+            "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+        })
+        return {
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": f"{resource_name(target.name)}-egress", "namespace": self.namespace,
+                         "labels": self._labels(target)},
+            "spec": {"podSelector": {"matchLabels": {APP_LABEL: target.name}},
+                     "policyTypes": ["Egress"], "egress": egress},
+        }
+
+    # ── image ──────────────────────────────────────────────────────────
+
+    def node_platform(self) -> str:
+        """節點的 `os/arch`（例 `linux/arm64`）。單節點；多節點時以第一個為準。"""
+        nodes = self.core.list_node().items
+        if not nodes:
+            raise RolloutFailed("the k3s cluster has no nodes", stage="APPLY")
+        info = nodes[0].status.node_info
+        return f"{info.operating_system}/{info.architecture}"
+
+    def ensure_pull_secret(self, host: str, docker_config_json: str) -> str:
+        """建立或更新這個 registry 主機的 pull secret，回傳名稱。同主機的 Application 共用一份。
+
+        只有節點拉 image 時用得到；Pod 本身拿不到（沒有掛進容器）。
+        """
+        name = "zentra-registry-" + re.sub(r"[^a-z0-9]+", "-", host.lower()).strip("-")
+        body = {
+            "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
+            "metadata": {"name": name, "namespace": self.namespace, "labels": {MANAGED_LABEL: "true"}},
+            "stringData": {".dockerconfigjson": docker_config_json},
+        }
+        try:
+            self._upsert(body, self.core.create_namespaced_secret, self.core.replace_namespaced_secret)
+        except ApiException as exc:
+            raise RolloutFailed(f"could not store the registry credentials in k3s: {exc.status} {_reason(exc)}",
+                                stage="APPLY") from exc
+        return name
+
+    # ── 套用 ───────────────────────────────────────────────────────────
+
+    def apply(self, target: AppTarget, *, timeout_seconds: int) -> None:
+        """把 target 寫進 k3s（不等它上線）。順序：網路規則 → Deployment → Service → Ingress。"""
+        name = resource_name(target.name)
+        try:
+            egress = self.render_egress(target, extra_deny=self._node_networks())
+            if egress is None:
+                self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
+            else:
+                self._upsert(egress, self.net.create_namespaced_network_policy,
+                             self.net.replace_namespaced_network_policy)
+            self._upsert(self.render_deployment(target, timeout_seconds=timeout_seconds),
+                         self.apps.create_namespaced_deployment, self.apps.replace_namespaced_deployment)
+            # Service 的 clusterIP 是 k3s 指派、不能改，所以用 patch 不用整份取代。
+            self._upsert(self.render_service(target), self.core.create_namespaced_service,
+                         self.core.patch_namespaced_service)
+            if target.spec.get("expose") == "public":
+                self._upsert(self.render_ingress(target), self.net.create_namespaced_ingress,
+                             self.net.replace_namespaced_ingress)
+            else:
+                self._delete(self.net.delete_namespaced_ingress, name)
+        except ApiException as exc:
+            raise RolloutFailed(f"k3s rejected the resources: {exc.status} {_reason(exc)}",
+                                stage="APPLY") from exc
+
+    def _upsert(self, body: dict, create, update) -> None:
+        try:
+            create(self.namespace, body)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+            update(body["metadata"]["name"], self.namespace, body)
+
+    def _delete(self, delete, name: str) -> None:
+        try:
+            delete(name, self.namespace)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    # ── 等上線 ─────────────────────────────────────────────────────────
+
+    def wait_rollout(self, target: AppTarget, *, timeout_seconds: int, fail_fast: bool = True) -> None:
+        """等這次部署的 Pod 全部就緒、舊的收完。失敗拋 RolloutFailed（stage ROLLOUT）。
+
+        `fail_fast`：看到拉不到 image、一直重啟就立刻判失敗。退回舊版時關掉 —— 舊 Pod 的重啟次數是以前累積的。
+        """
+        name = resource_name(target.name)
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            deployment = self.apps.read_namespaced_deployment(name, self.namespace)
+            if fail_fast:
+                self._check_pods(target)
+            status = deployment.status
+            wanted = int(deployment.spec.replicas or 0)
+            for condition in status.conditions or []:
+                if condition.type == "Progressing" and condition.reason == "ProgressDeadlineExceeded":
+                    raise RolloutFailed(
+                        f"the new version did not become ready within {timeout_seconds} seconds",
+                        stage="ROLLOUT", details=self._pod_details(target))
+            if ((status.observed_generation or 0) >= (deployment.metadata.generation or 0)
+                    and int(status.updated_replicas or 0) == wanted
+                    and int(status.available_replicas or 0) == wanted
+                    and int(status.replicas or 0) == wanted):
+                return
+            if time.monotonic() >= deadline:
+                raise RolloutFailed(
+                    f"the new version did not become ready within {timeout_seconds} seconds",
+                    stage="ROLLOUT", details=self._pod_details(target))
+            time.sleep(2)
+
+    def _pods(self, target: AppTarget) -> list:
+        return self.core.list_namespaced_pod(
+            self.namespace, label_selector=f"{DEPLOYMENT_LABEL}={target.deployment_id}").items
+
+    def _check_pods(self, target: AppTarget) -> None:
+        for pod in self._pods(target):
+            for status in pod.status.init_container_statuses or []:
+                terminated = status.state.terminated if status.state else None
+                if status.name == "netguard" and terminated is not None and terminated.exit_code != 0:
+                    raise RolloutFailed("network isolation could not be confirmed, so the app was not started",
+                                        stage="ROLLOUT", details=self._pod_details(target))
+            for status in pod.status.container_statuses or []:
+                waiting = status.state.waiting if status.state else None
+                if waiting is not None and waiting.reason in _FATAL_WAITING:
+                    raise RolloutFailed(
+                        f"{_FATAL_WAITING[waiting.reason]}（{waiting.reason}）: {(waiting.message or '')[:300]}",
+                        stage="ROLLOUT", details=self._pod_details(target))
+                if int(status.restart_count or 0) >= MAX_RESTARTS_DURING_ROLLOUT:
+                    raise RolloutFailed(
+                        f"the container restarted {status.restart_count} times while starting",
+                        stage="ROLLOUT", details=self._pod_details(target))
+
+    def _pod_details(self, target: AppTarget) -> dict[str, Any]:
+        """失敗時附上的線索：每個 Pod 的狀態、上次結束原因（例 OOMKilled）、最後幾行 log。"""
+        pods = []
+        for pod in self._pods(target)[:3]:
+            app = next((s for s in pod.status.container_statuses or [] if s.name == APP_CONTAINER), None)
+            last = app.last_state.terminated if app is not None and app.last_state else None
+            waiting = app.state.waiting if app is not None and app.state else None
+            pods.append({
+                "pod": pod.metadata.name,
+                "phase": pod.status.phase,
+                "ready": bool(app and app.ready),
+                "restarts": int(app.restart_count) if app else 0,
+                "waiting": waiting.reason if waiting else None,
+                "last_exit": None if last is None else {"code": last.exit_code, "reason": last.reason},
+                "log_tail": self._log_tail(pod.metadata.name, previous=last is not None),
+            })
+        return {"pods": pods}
+
+    def _log_tail(self, pod_name: str, *, previous: bool) -> str:
+        """一直重啟的容器，「上一次」的 log 常常已經被換掉（實測回 `unable to retrieve…`）；
+        不帶 previous 時 k3s 會給最近一次結束的那份。所以先讀目前的，沒有才讀上一次的。"""
+        for prev in ((False, True) if previous else (False,)):
+            try:
+                text = self.core.read_namespaced_pod_log(
+                    pod_name, self.namespace, container=APP_CONTAINER, previous=prev, tail_lines=20) or ""
+            except ApiException:
+                continue
+            if text.strip() and not text.startswith("unable to retrieve"):
+                return text[-2000:]
+        return ""
+
+    # ── 收掉 ───────────────────────────────────────────────────────────
+
+    def teardown(self, app_name: str) -> None:
+        """收掉這個 Application 的所有 k3s 資源。冪等。"""
+        name = resource_name(app_name)
+        self._delete(self.net.delete_namespaced_ingress, name)
+        self._delete(self.core.delete_namespaced_service, name)
+        try:
+            self.apps.delete_namespaced_deployment(name, self.namespace, propagation_policy="Background")
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+        self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
+
+
+def _reason(exc: ApiException) -> str:
+    """k3s 的錯誤 body 是 JSON，取 message 就好，不要把整串原文丟給使用者。"""
+    import json
+
+    try:
+        return json.loads(exc.body or "{}").get("message") or exc.reason or ""
+    except (ValueError, AttributeError):
+        return exc.reason or ""

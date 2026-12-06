@@ -13,6 +13,15 @@ KEDA_VERSION=2.16.1
 
 if ! limactl list -q | grep -qx "$VM"; then
   limactl create --name "$VM" --tty=false "$HERE/lima.yaml"
+elif ! grep -q "hostPort: 18080" "$HOME/.lima/$VM/lima.yaml"; then
+  # 這台 VM 建立時還沒有 Application 的入口。轉出的 port 只能關機改設定，所以重開一次。
+  # 和 lima.yaml 的 portForwards 保持一致。
+  echo "adding the application ingress port to $VM (restarts the VM once)"
+  limactl stop "$VM" >/dev/null 2>&1 || true
+  limactl edit "$VM" --tty=false --set '.portForwards = [
+    {"guestPort": 16443, "hostIP": "127.0.0.1", "hostPort": 16443},
+    {"guestPort": 18080, "hostIP": "127.0.0.1", "hostPort": 18080},
+    {"guestPortRange": [1, 65535], "ignore": true}]'
 fi
 limactl start "$VM" >/dev/null 2>&1 || limactl start "$VM"
 
@@ -31,6 +40,12 @@ kubectl apply -f "$HERE/manifests/"
 # 它是 namespace 建好後才由 k3s 補上的，所以用 patch，不放進 manifest。
 until kubectl -n zentra-agents get serviceaccount default >/dev/null 2>&1; do sleep 1; done
 kubectl -n zentra-agents patch serviceaccount default -p '{"automountServiceAccountToken": false}' >/dev/null
+until kubectl -n zentra-apps get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+kubectl -n zentra-apps patch serviceaccount default -p '{"automountServiceAccountToken": false}' >/dev/null
+
+# Application 的入口（manifests/40-ingress.yaml）。第一次要下載 chart 與 image，給久一點。
+until kubectl -n zentra-ingress get deploy zentra-traefik >/dev/null 2>&1; do sleep 2; done
+kubectl -n zentra-ingress rollout status deploy/zentra-traefik --timeout=300s
 
 # worker 的 kubeconfig：只有 zentra-agents namespace 的權限。
 # worker 在 compose 裡，從容器看主機是 host.docker.internal（k3s 憑證已含這個名字）。

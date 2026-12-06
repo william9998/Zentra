@@ -3,8 +3,10 @@
 **欄位名不准自創。** 契約要改 → 開 SPEC-QUESTION，不要在這裡偷加欄位。
 """
 
+import ipaddress
+import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from uuid import UUID
 
@@ -12,7 +14,9 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from apps.api.enums import AgentSourceType, AgentVersionStatus, ErrorCode, EventType
+from apps.api.enums import (
+    AgentSourceType, AgentVersionStatus, ApplicationType, DeploymentStatus, ErrorCode, EventType,
+)
 
 
 class StrictRequest(BaseModel):
@@ -703,3 +707,235 @@ class NotifyEmailResponse(BaseModel):
 
     accepted: bool
     message_id: str
+
+
+# ---- Application（specs/application.md）----
+
+APPLICATION_NAME_PATTERN = r"^[a-z]([a-z0-9-]{0,28}[a-z0-9])?$"
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_CPU = re.compile(r"^(?:([1-9][0-9]{0,4})m|([1-9][0-9]?)(?:\.([0-9]{1,3}))?|0\.([0-9]{1,3}))$")
+_MEMORY = re.compile(r"^([1-9][0-9]{0,5})(Mi|Gi)$")
+#: 一個容器最多能要多少。和 agent 容器同一個量級（specs/agent.md 〈容器限制〉）。
+APPLICATION_MAX_CPU_MILLIS = 2000
+APPLICATION_MAX_MEMORY_MIB = 2048
+
+
+def cpu_millis(value: str) -> int:
+    """`500m` → 500，`1` → 1000，`1.5` → 1500。格式不對拋 ValueError。"""
+    match = _CPU.match(value)
+    if not match:
+        raise ValueError("cpu must look like 250m, 1 or 1.5")
+    milli, whole, frac, small = match.groups()
+    if milli:
+        return int(milli)
+    if whole:
+        return int(whole) * 1000 + (int((frac or "0").ljust(3, "0")) if frac else 0)
+    return int(small.ljust(3, "0"))
+
+
+def memory_mib(value: str) -> int:
+    match = _MEMORY.match(value)
+    if not match:
+        raise ValueError("memory must look like 256Mi or 1Gi")
+    amount, unit = match.groups()
+    return int(amount) * (1024 if unit == "Gi" else 1)
+
+
+class ApplicationResources(StrictRequest):
+    #: 上限。CPU 超過會被放慢；記憶體超過容器會被殺掉重啟。
+    cpu: str = "500m"
+    memory: str = "512Mi"
+
+    @field_validator("cpu")
+    @classmethod
+    def _cpu(cls, value: str) -> str:
+        millis = cpu_millis(value)
+        if not 10 <= millis <= APPLICATION_MAX_CPU_MILLIS:
+            raise ValueError(f"cpu must be between 10m and {APPLICATION_MAX_CPU_MILLIS}m")
+        return value
+
+    @field_validator("memory")
+    @classmethod
+    def _memory(cls, value: str) -> str:
+        mib = memory_mib(value)
+        if not 32 <= mib <= APPLICATION_MAX_MEMORY_MIB:
+            raise ValueError(f"memory must be between 32Mi and {APPLICATION_MAX_MEMORY_MIB}Mi")
+        return value
+
+
+class EgressAllowRule(StrictRequest):
+    """容器可以連出去的一個網段。預設什麼都連不到。"""
+
+    #: IPv4 CIDR，例 `203.0.113.10/32`、`0.0.0.0/0`（= 外網全開，平台網段仍擋）。
+    cidr: str
+    #: 空 = 所有 port。
+    ports: list[int] = Field(default_factory=list, max_length=10)
+
+    @field_validator("cidr")
+    @classmethod
+    def _cidr(cls, value: str) -> str:
+        try:
+            network = ipaddress.IPv4Network(value, strict=True)
+        except ValueError as exc:
+            raise ValueError("cidr must be an IPv4 network such as 203.0.113.0/24 "
+                             "(host bits must be zero)") from exc
+        return str(network)
+
+    @field_validator("ports")
+    @classmethod
+    def _ports(cls, value: list[int]) -> list[int]:
+        if any(not 1 <= port <= 65535 for port in value):
+            raise ValueError("ports must be between 1 and 65535")
+        return sorted(set(value))
+
+
+class ApplicationSpec(StrictRequest):
+    """一個 Application 怎麼跑。存進 revision 後不再改變。"""
+
+    #: 容器自己監聽的 port。容器不是 root，所以要 ≥ 1024。
+    port: int = Field(default=8080, ge=1024, le=65535)
+    #: 回 2xx 就算準備好的路徑。省略 = 只看 port 有沒有在聽。
+    health_path: str | None = Field(default=None, max_length=256, pattern=r"^/[\x21-\x7e]*$")
+    replicas: int = Field(default=1, ge=1, le=10)
+    resources: ApplicationResources = Field(default_factory=ApplicationResources)
+    #: 明文環境變數，會進容器。機密不要放這裡（機密參照是下一步）。
+    env: dict[str, str] = Field(default_factory=dict)
+    #: `public` = 平台給一個對外網址；`none` = 不開網址（只有叢集內部用得到，現在等於沒人連得到）。
+    expose: Literal["public", "none"] = "public"
+    #: 允許連出去的網段。空 = 什麼都連不到（含 DNS）。
+    egress: list[EgressAllowRule] = Field(default_factory=list, max_length=20)
+
+    @field_validator("env")
+    @classmethod
+    def _env(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 100:
+            raise ValueError("at most 100 environment variables")
+        for name, item in value.items():
+            if not _ENV_NAME.match(name):
+                raise ValueError(f"environment variable name {name!r} is invalid")
+            if len(item) > 4096:
+                raise ValueError(f"environment variable {name!r} is longer than 4096 characters")
+        return value
+
+
+class CreateApplicationRequest(StrictRequest):
+    name: str = Field(min_length=1, max_length=30, pattern=APPLICATION_NAME_PATTERN)
+    type: ApplicationType
+    description: str | None = Field(default=None, max_length=1000)
+    spec: ApplicationSpec = Field(default_factory=ApplicationSpec)
+
+
+class UpdateApplicationRequest(StrictRequest):
+    """`spec` 改的是**下一次部署**用的設定，不會自己重新部署。"""
+
+    description: str | None = Field(default=None, max_length=1000)
+    spec: ApplicationSpec | None = None
+
+    @model_validator(mode="after")
+    def _something(self) -> "UpdateApplicationRequest":
+        if not self.model_fields_set:
+            raise ValueError("send description and/or spec")
+        return self
+
+
+class CreateDeploymentRequest(StrictRequest):
+    #: `ghcr.io/me/app:v1`（平台向 registry 換成 digest）或 `…@sha256:<64hex>`。私有 registry 先存憑證（/v1/registries）。
+    image_ref: str = Field(min_length=1, max_length=2048)
+    #: 省略 = 用 Application 現在的 spec；有帶就用這份，**上線成功後**它成為 Application 的 spec。
+    spec: ApplicationSpec | None = None
+
+    @field_validator("image_ref")
+    @classmethod
+    def _image_ref(cls, value: str) -> str:
+        from apps.api.services import oci
+
+        try:
+            oci.parse(value)
+        except oci.ImageError as exc:
+            raise ValueError(str(exc)) from None
+        return value.strip()
+
+
+class ApplicationRevisionResponse(BaseModel):
+    revision_id: str
+    revision: int
+    #: 一律是 digest 形式（`host/repo@sha256:…`）。
+    image_ref: str
+    digest: str
+    #: image 支援的平台，例 ["linux/amd64", "linux/arm64"]。
+    platforms: list[str] | None
+    spec: dict[str, Any]
+    created_at: datetime
+
+
+class DeploymentResponse(BaseModel):
+    deployment_id: str
+    application_id: str
+    application_name: str
+    revision: int
+    image_ref: str
+    #: 呼叫端原本送的 image（可能是 tag）。
+    requested_image: str | None
+    #: 開始時線上的版本號；第一次部署或還沒開始時是 null。
+    previous_revision: int | None
+    status: DeploymentStatus
+    error: dict[str, Any] | None
+    actor: str
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+class ApplicationResponse(BaseModel):
+    application_id: str
+    name: str
+    type: ApplicationType
+    description: str | None
+    spec: dict[str, Any]
+    #: 對外網址。`expose = none` 或還沒部署成功時是 null。
+    endpoint: str | None
+    live_revision: ApplicationRevisionResponse | None
+    latest_deployment: DeploymentResponse | None
+    #: 刪除已登記，平台正在收資源。
+    deleting: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class ApplicationListResponse(BaseModel):
+    items: list[ApplicationResponse]
+    next_cursor: str | None
+
+
+class DeploymentListResponse(BaseModel):
+    items: list[DeploymentResponse]
+    next_cursor: str | None
+
+
+class ApplicationRevisionListResponse(BaseModel):
+    items: list[ApplicationRevisionResponse]
+    next_cursor: str | None
+
+
+# ---- 私有 registry 憑證（specs/application.md §私有 registry）----
+
+
+class RegistryCredentialRequest(StrictRequest):
+    #: 只在 POST 用；PUT 不能改主機（換主機 = 刪掉再建）。
+    host: str | None = Field(default=None, min_length=1, max_length=255)
+    username: str = Field(min_length=1, max_length=255)
+    #: 唯讀的 token（GHCR：只勾 read:packages 的 PAT）。只寫不讀。
+    password: str = Field(min_length=1, max_length=4096)
+
+
+class RegistryCredentialResponse(BaseModel):
+    registry_id: str
+    host: str
+    username: str
+    password_last_four: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class RegistryCredentialListResponse(BaseModel):
+    items: list[RegistryCredentialResponse]

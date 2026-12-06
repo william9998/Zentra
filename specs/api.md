@@ -1,20 +1,39 @@
 # REST API（`/v1`）
 
 前後端唯一的約定。Console 的欄位名只出現在 `apps/console/static/js/api.js`。
-容器用的 `/internal/*` 看 [gateway.md](gateway.md)；MCP 看 [mcp.md](mcp.md)。
+容器用的 `/internal/*` 看 [gateway.md](gateway.md)；MCP 看 [mcp.md](mcp.md)；Application（自己開 port 的服務）與私有 registry 憑證（`/v1/registries`）看 [application.md](application.md)。
 
 ## 通則
 
 | 項目 | 規則 |
 |---|---|
 | Base | `http://<host>/v1`，Console 同源 |
-| 認證 | `/v1` 沒有平台層認證。唯一的 key 是 Agent 的下游 API key，只在建 Run 時檢查 |
+| 認證 | 管理者 token（見下方〈認證〉）；建 Run、查 Run 用 Agent 的下游 API key |
 | 時間 | RFC 3339 UTC |
 | ID | UUID v7 |
 | 分頁 | `?limit=50&cursor=…`，回應一定有 `next_cursor`（沒下一頁 = `null`） |
 | 金額 | `cost_usd` 是字串（`"0.0182"`） |
 | 多餘欄位 | request 帶未定義欄位 → `422 VALIDATION_ERROR` |
 | OpenAPI | `/openapi.json`（不含 Console 與 `/internal/*`） |
+
+### 認證
+
+`ZENTRA_ADMIN_TOKEN`（只放在 app 的環境變數）有設時，`/v1` 都要帶管理者憑證，**除了**給下游呼叫 Agent 的路徑：
+
+| 不需要管理者憑證 | 用什麼 |
+|---|---|
+| `POST /v1/agents/{id}/runs`、`POST /v1/agents/{id}/runs:invoke` | Agent 的 `zk_live_…`（見〈下游 API key〉） |
+| `GET /v1/runs/{run_id}`、`GET /v1/runs/{run_id}/events`、`GET /v1/agents/{id}/openapi.json` | 不用 |
+| `/v1/session` | 登入本身 |
+
+帶法二選一：
+
+- 程式（CI、CLI、外部 AI）：`Authorization: Bearer <ZENTRA_ADMIN_TOKEN>`
+- Console：`POST /v1/session` `{token}` → `200 {auth_required, authenticated}` 並設 HttpOnly、SameSite=Strict 的 cookie `zentra_session`（值是 token 的 HMAC，不是 token 本身；換 token 全部失效，7 天過期）。`GET /v1/session` 查狀態，`DELETE /v1/session` 登出。token 錯 → `401`。
+
+沒帶或錯 → `401 UNAUTHENTICATED`，Console 收到就導到 `/console/login`。新加的路由預設受保護（`apps/api/auth.py` 是白名單制）。
+**沒設 token = `/v1` 全開**（舊行為，啟動時 log 警告）；主機的 8000 對外可連、或 CI 要從別台呼叫時一定要設。
+現在只有一把 token，沒有使用者、沒有權限分級；部署紀錄的 `actor` 只分得出 `admin-token` / `console`。
 
 ### 錯誤格式（全平台唯一）
 
@@ -33,7 +52,7 @@
 | `QUOTA_EXCEEDED` | 429 | 是 | 一次性沙盒滿了 |
 | `AGENT_NOT_PUBLISHED` | 409 | 否 | 沒有 `PUBLISHED` 版本 |
 | `AGENT_NOT_RUNNING` | 409 | 否 | 常駐容器 10 分鐘內死 4 次被放棄。Run 仍建立（直接 `FAILED`），回應帶 `run_id` |
-| `VERSION_CONFLICT` | 409 | 否 | 同版號驗證中；刪仍被引用的機密；出口規則 host 重複；改已撤銷的 MCP key |
+| `VERSION_CONFLICT` | 409 | 否 | 同版號驗證中；刪仍被引用的機密；出口規則 host 重複；改已撤銷的 MCP key；Application 刪除中；Idempotency-Key 內容不同 |
 | `BUILD_FAILED` | — | 否 | 版本驗證失敗 |
 | `SANDBOX_TIMEOUT` | — | 是 | Run 逾時；同步呼叫等超過 60 秒 |
 | `SANDBOX_ERROR` | — | 是 | 容器啟動失敗或崩潰 |
@@ -41,6 +60,7 @@
 | `EGRESS_BLOCKED` | 403 | 否 | 對外請求被政策擋，原因在 `details.reason` |
 | `EGRESS_FAILED` | 502 | 是 | 政策放行但打不通 |
 | `USER_CODE_ERROR` | — | 否 | Agent 程式拋例外，或 output 不符合 `output_schema`（`details.stage = "OUTPUT"`） |
+| `DEPLOYMENT_FAILED` | — | 否 | Application 的新版本沒能上線（`details.stage` ∈ `CONFIG` / `APPLY` / `ROLLOUT`，見 [application.md](application.md)） |
 | `INTERNAL_ERROR` | 500 | 是 | |
 
 HTTP 是 `—` 的只出現在 Run / 版本的 `error` 物件裡。
