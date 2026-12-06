@@ -176,19 +176,21 @@ async def take_work(
     bound: tuple[str, str] = Depends(require_container_token),
     redis: Redis = Depends(get_redis),
     authorization: str = Header(default=""),
+    instance: str = Header(default="", alias="X-Zentra-Instance", max_length=80),
 ) -> Response:
     """常駐容器 long-poll 取工作（ZEN-015 / ADR-0012）。
 
-    **這是「容器拉、平台不推」的那一條路。** 讓平台推的話容器得監聽連線，
-    SPEC §8.1「容器內不開對外 HTTP port」與 L1 的「沙盒只有一個對外方向」就失效了。
-    用拉的，網路拓撲一個字都不用改。
+    **這是「容器拉、平台不推」的那一條路。** 讓平台推的話容器得監聽連線、
+    平台得連進沙盒；用拉的，沙盒仍然只有「連出到 app」這一個方向。
+    （容器唯一監聽的是 `:8080/healthz`，只給 k3s 做健康檢查，見 specs/runtime.md。）
 
     回應：
       · `200` + 工作項（含**那一個 Run 的** run token）
       · `204` 逾時，沒有工作 —— 容器應該立刻再打一次
 
     **取工作本身就是健康訊號**：容器能來要工作，表示它的 event loop 沒被卡死、
-    網路通、憑證有效。那正是我們想知道的全部，所以不另外做 `/healthz`。
+    網路通、憑證有效。Docker 模式的存活檢查就看這個；k3s 模式由容器的 `/healthz`
+    回報同一件事（最近 60 秒內來要過工作）。
     """
     import uuid as _uuid
 
@@ -224,7 +226,8 @@ async def take_work(
                            "(%s) has been revoked", item.get("run_id"), row.id)
             return Response(status_code=204)
         async with db.transaction() as conn:
-            started = await container_service.start_taken_run(conn, row.id, item.get("run_id"))
+            started = await container_service.start_taken_run(
+                conn, row.id, item.get("run_id"), instance=instance or None)
         if started is not None:
             break
 
@@ -238,6 +241,36 @@ async def take_work(
         status_code=200,
         media_type="application/json",
     )
+
+
+@router.get("/agents/{agent_id}/scaling")
+async def scaling_load(
+    agent_id: str,
+    bound: tuple[str, str] = Depends(require_container_token),
+) -> dict:
+    """KEDA 問「這個版本現在有多少工作」（k3s 模式，deploy/k3s/README.md）。
+
+    回 `{"load": 排隊 + 執行中的 Run 數}`。KEDA 用 `load / 每個容器的名額` 決定開幾個容器，
+    `load = 0` 持續 `CONTAINER_IDLE_TIMEOUT_SECONDS` 就縮到 0。
+
+    **用那個版本自己的 container token**（KEDA 從同一個 Secret 讀）：只看得到自己的數字，
+    agent 容器拿同一把來問也只是知道自己有多忙。
+    """
+    import uuid as _uuid
+
+    bound_agent_id, bound_container_id = bound
+    if not bound_container_id:
+        return {"load": 0}
+    async with db.connection() as conn:
+        load = await conn.fetchval(
+            """
+            SELECT count(*) FROM runs r
+            JOIN agent_containers c ON c.agent_version_id = r.agent_version_id
+            WHERE c.id = $1 AND r.status IN ('SCHEDULING', 'RUNNING')
+            """,
+            _uuid.UUID(bound_container_id),
+        )
+    return {"load": int(load or 0)}
 
 
 @router.post("/registry/events")

@@ -104,6 +104,39 @@ class SandboxManager:
     def driver(self) -> _BlockingDriverAdapter:
         return self._blocking_driver
 
+    @property
+    def raw_driver(self) -> SandboxDriver:
+        """k3s 模式的常駐容器操作（ensure_resident 等）是同步的，直接用 driver 本身。"""
+        return self._driver
+
+    def apply_resident(
+        self,
+        container_uuid: str,
+        agent_id: str,
+        version_id: str,
+        container_token: str,
+        image_ref: str,
+        *,
+        max_concurrent_runs: int,
+        max_replicas: int,
+        idle_seconds: int,
+    ) -> str:
+        """k3s 模式：建立或更新這個版本的常駐容器組（Deployment + KEDA）。回傳名稱。
+
+        env 一樣經過 `SandboxSpec.for_serve` 驗證是精確集合；KEDA 問工作量的網址
+        是這把 token 綁定的 agent 的 `/scaling`。
+        """
+        spec = SandboxSpec.for_serve(
+            container_uuid=container_uuid, agent_id=agent_id, image_ref=image_ref,
+            network=self._network, gateway_url=self._gateway_url,
+            container_token=container_token, max_concurrent_runs=max_concurrent_runs,
+        )
+        return self._driver.ensure_resident(
+            spec, agent_id=agent_id, version_id=version_id,
+            scaling_url=f"{self._gateway_url.rstrip('/')}/agents/{agent_id}/scaling",
+            per_pod=max_concurrent_runs, max_replicas=max_replicas, idle_seconds=idle_seconds,
+        )
+
     def reserve(self, run_id: str) -> None:
         ok = self._reserve(keys=[INFLIGHT_KEY],
                            args=[time.time(), self._max_concurrent, LEASE_SECONDS, run_id])
@@ -238,3 +271,50 @@ class SandboxManager:
             return SandboxExecution(image=image, handle=handle, exit=result)
         finally:
             self.driver.destroy(handle)
+
+
+_DRIVER: SandboxDriver | None = None
+
+
+def build_manager(redis: Redis, settings) -> SandboxManager:
+    """依 `SANDBOX_DRIVER` 建出 manager。driver 每個行程建一次（k3s client 建立要讀 kubeconfig）。
+
+    k3s 模式的 gateway 位址不同：Pod 在 VM 裡，從那裡看 app 是 `K3S_GATEWAY_URL`。
+    """
+    global _DRIVER
+    if settings.sandbox_driver == "k3s":
+        if _DRIVER is None:
+            from apps.sandbox.drivers.docker_driver import RegistryCredentialStore
+            from apps.sandbox.drivers.k3s_driver import K3sSandboxDriver
+            from apps.sandbox.drivers.registry import RegistryInspector
+
+            def registry_for(platform: str) -> RegistryInspector:
+                creds = RegistryCredentialStore().resolve(settings.internal_registry_host + "/x") or {}
+                return RegistryInspector(
+                    internal_host=settings.internal_registry_host,
+                    internal_url=settings.internal_registry_url,
+                    node_platform=platform,
+                    username=creds.get("username"), password=creds.get("password"),
+                )
+
+            _DRIVER = K3sSandboxDriver(
+                kubeconfig=settings.k3s_kubeconfig,
+                namespace=settings.k3s_namespace,
+                isolation_probe=settings.k3s_isolation_probe,
+                netguard_image=settings.k3s_netguard_image,
+                registry_factory=registry_for,
+            )
+        gateway_url = settings.k3s_gateway_url
+    else:
+        if _DRIVER is None:
+            import docker
+
+            from apps.sandbox.drivers.docker_driver import DockerSandboxDriver
+            _DRIVER = DockerSandboxDriver(docker.from_env())
+        gateway_url = settings.sandbox_gateway_url
+    return SandboxManager(
+        _DRIVER, redis,
+        network=settings.sandbox_network,
+        gateway_url=gateway_url,
+        max_concurrent=settings.sandbox_max_concurrent,
+    )

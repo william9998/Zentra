@@ -1,0 +1,74 @@
+# worker 用這個身分操作 k3s，權限只到 zentra-agents 這個 namespace。
+# 比 docker.sock（等同主機 root）窄得多。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zentra-worker
+  namespace: zentra-agents
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zentra-worker
+  namespace: zentra-agents
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "secrets", "events"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch", "create", "delete", "deletecollection"]
+- apiGroups: ["keda.sh"]
+  resources: ["scaledobjects", "triggerauthentications"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zentra-worker
+  namespace: zentra-agents
+subjects:
+- kind: ServiceAccount
+  name: zentra-worker
+  namespace: zentra-agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: zentra-worker
+---
+# 長期 token，up.sh 用它產生 worker 的 kubeconfig（平台這側的憑證，不進 agent 容器）。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: zentra-worker-token
+  namespace: zentra-agents
+  annotations:
+    kubernetes.io/service-account.name: zentra-worker
+type: kubernetes.io/service-account-token
+---
+# 發布時要知道節點的平台（linux/arm64…），image 架構不符就擋。只讀 nodes。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: zentra-worker-nodes
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: zentra-worker-nodes
+subjects:
+- kind: ServiceAccount
+  name: zentra-worker
+  namespace: zentra-agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: zentra-worker-nodes

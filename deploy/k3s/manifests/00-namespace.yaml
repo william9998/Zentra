@@ -1,0 +1,9 @@
+# agent 容器全部放在這個 namespace。Pod Security「restricted」會擋掉任何
+# 以 root 執行、沒拿掉特權、允許提權的 Pod —— driver 漏設時這裡是第二道關。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: zentra-agents
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.31

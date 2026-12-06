@@ -1,7 +1,17 @@
 # Internal Gateway（`/internal/*`）
 
 `app` 上給容器用的路由，也是容器唯一連得到的對端。長期憑證（LLM 金鑰、機密、SMTP 密碼）只留在這一側；容器只拿短命 token。
-不列入公開 OpenAPI，前端不呼叫。`/internal/*` 在主機 `:8000` 也連得到，所以每條路由都必須驗 token。
+不列入公開 OpenAPI，前端不呼叫。
+
+`app` 有兩個入口（`apps/api/serve.py`、`apps/api/portsplit.py`）：
+
+| port | 服務 | 誰連 |
+|---|---|---|
+| `8000` | `/v1`、`/mcp`、Console、`/healthz` | 人、外部程式。**不收 `/internal/*`** |
+| `8001` | `/internal/*`、`/healthz` | 容器、registry 通知。**不收 `/v1`**；主機上只綁 `127.0.0.1` |
+
+`/v1` 沒有平台層認證，所以容器不能碰到它：k3s 模式 NetworkPolicy 只放 `8001`；Docker 模式容器和 app 在同一個沙盒網段，
+從 `SANDBOX_SUBNET` 連進 `8000` 的請求一律 404。`/internal/*` 主機上連得到，所以每條路由仍必須驗 token。
 
 ```
 容器（沒有金鑰）                 Gateway（app）
@@ -15,7 +25,7 @@
 | token | 發給 | 綁定 | 有效期 | 能打 |
 |---|---|---|---|---|
 | run token | 一筆 Run | `run_id` | = `timeout_seconds` | `/runs/{自己}/*`、`/llm/*`、`/egress/*`、`/notify/*` |
-| container token | 常駐容器 | `agent_id + container_uuid` | 30 天 | 只有 `GET /agents/{自己}/work` |
+| container token | 常駐容器 | `agent_id + container_uuid` | 30 天 | 只有 `GET /agents/{自己}/work`、`GET /agents/{自己}/scaling` |
 | validation token | 驗證容器 | `agent_version_id` | ≤ 600 秒 | 只有 `POST /versions/{自己}/validation`，且版本仍是 `BUILDING` |
 
 - 都是 `secrets.token_urlsafe(32)`，存 Redis，`Authorization: Bearer`。
@@ -32,7 +42,8 @@
 | `POST` | `/internal/llm/v1/{chat/completions \| responses}` | run | 代打 LLM |
 | `POST` | `/internal/egress/request` | run | 代打外部 HTTP |
 | `POST` | `/internal/notify/email` | run | 寄信 |
-| `GET` | `/internal/agents/{agent_id}/work` | container | 長輪詢取工作（25 秒；`200` / `204`） |
+| `GET` | `/internal/agents/{agent_id}/work` | container | 長輪詢取工作（25 秒；`200` / `204`）。可帶 `X-Zentra-Instance: <自己的名字>`（≤ 80 字，k3s 是 Pod 名），記進 `runs.sandbox_id` |
+| `GET` | `/internal/agents/{agent_id}/scaling` | container | k3s 模式給 KEDA 問：`{"load": 排隊 + 執行中的 Run 數}`，只算這把 token 綁的那個版本。沒帶容器 id 的舊 token 回 `0` |
 | `POST` | `/internal/versions/{version_id}/validation` | validation | 回報驗證結果 |
 | `POST` | `/internal/registry/events` | 無 | registry push 通知 → 註冊版本。內容不被信任，註冊前回頭向 registry 確認 tag 指向該 digest。永遠回 200 |
 
@@ -57,7 +68,7 @@
 
 ## LLM 代打
 
-`ctx.llm()` 回傳 LangChain chat model，`base_url = http://app:8000/internal/llm/v1`、`api_key = run token`。
+`ctx.llm()` 回傳 LangChain chat model，`base_url = http://app:8001/internal/llm/v1`、`api_key = run token`。
 
 - 只代理 `chat/completions`、`responses`，其他 `404`。
 - 金鑰：Agent 自己的（`agent_llm_credentials`）→ 沒有就用 `ZENTRA_LLM_API_KEY` / `ZENTRA_LLM_BASE_URL`。`llm_calls.credential_source` 記 `AGENT` / `PLATFORM`。
@@ -90,7 +101,7 @@
 2. 固定送 `User-Agent: Zentra-Egress/1`（OKX 會擋 `Python-urllib/*`）。
 3. 不跟隨 redirect：3xx → `EGRESS_BLOCKED`（`REDIRECT`，`details.location`）。沒有任何旗標能關掉這條。
 4. `http` / `https` 都可以，port 不限；其他 scheme → `SCHEME_NOT_ALLOWED`。
-5. 不檢查目的是否為內網，只看白名單。白名單擋平台服務名與 loopback，但只擋名字：平台的內網 IP 或 `host.docker.internal:8000/6000/5432/6379` 仍連得到。
+5. 不檢查目的是否為內網，只看白名單。白名單擋平台服務名與 loopback，但只擋名字：平台的內網 IP 或 `host.docker.internal:8000/8001/6000/5432/6379` 仍連得到。
 6. 上限：request ≤ 64 KiB、response ≤ 1 MiB、`timeout_seconds` 預設 10 上限 15、每 Run ≤ `EGRESS_MAX_CALLS_PER_RUN`（100）次（被擋的也算，計數來自 `egress_calls`）。超量一律錯誤，不截斷。
 7. 回傳 header 只留 `content-type`、`content-length`、`date`、`retry-after`、`x-ratelimit-*`。
 

@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse, urlunparse
 
 from pydantic import Field, field_validator
@@ -46,10 +47,43 @@ class Settings(BaseSettings):
     # Console 靜態檔（ADR-0006）：api 同時是 Console 的 web server，沒有 console 容器。
     console_dir: Path = _CONSOLE_DIR
 
+    # app 開兩個入口（apps/api/serve.py、apps/api/portsplit.py）：
+    #   public_port  —— `/v1`、`/mcp`、Console。給人和外部程式。
+    #   gateway_port —— 只有 `/internal/*`。給容器（和 registry 的通知）。
+    # 容器只准連 gateway_port，所以碰不到沒有平台層認證的 `/v1`。
+    public_port: int = Field(default=8000, validation_alias="APP_PORT")
+    gateway_port: int = Field(default=8001, validation_alias="GATEWAY_PORT")
+    #: Docker 模式沙盒網段。從這個網段連進 public_port 的請求一律拒絕
+    #: （容器跟 app 在同一個網段，光靠「給它哪個網址」擋不住它自己去敲 8000）。
+    sandbox_subnet: str | None = Field(default=None, validation_alias="SANDBOX_SUBNET")
+
     # 沙盒（P4：這裡不放任何長期憑證）
     sandbox_network: str = "zentra-sandbox-net"
-    sandbox_gateway_url: str = "http://app:8000/internal"
+    sandbox_gateway_url: str = "http://app:8001/internal"
     sandbox_max_concurrent: int = 10
+
+    # 誰管 agent 容器：`docker`（worker 直接操作 docker.sock，平台自己做健康檢查與重啟）
+    # 或 `k3s`（交給 k3s：健康檢查、重啟、KEDA 擴縮，見 deploy/k3s/README.md）。
+    sandbox_driver: Literal["docker", "k3s"] = Field(
+        default="docker", validation_alias="SANDBOX_DRIVER")
+    # ── k3s 模式 ────────────────────────────────────────────────────────
+    #: worker 連 k3s 用的 kubeconfig（compose secret，只有 zentra-agents namespace 的權限）。
+    k3s_kubeconfig: str = Field(
+        default="/run/secrets/zentra_kubeconfig", validation_alias="K3S_KUBECONFIG")
+    k3s_namespace: str = Field(default="zentra-agents", validation_alias="K3S_NAMESPACE")
+    #: 從 k3s 的 Pod 看 app 的位址。Lima VM 裡 192.168.5.2 就是主機的 127.0.0.1。
+    k3s_gateway_url: str = Field(
+        default="http://192.168.5.2:8001/internal", validation_alias="K3S_GATEWAY_URL")
+    #: 一個「應該被網路規則擋住、但規則沒生效時連得到」的位址。每個 Pod 的 netguard
+    #: 確認它連不到、gateway 連得到，才放 agent 程式啟動（k3s 套規則有約一秒的空檔）。
+    k3s_isolation_probe: str = Field(
+        default="192.168.5.2:6379", validation_alias="K3S_ISOLATION_PROBE")
+    #: 一個版本最多開幾個常駐容器（KEDA 的上限）。每個容器吃 2 GB 上限，開發 VM 是 8 GB。
+    k3s_max_replicas: int = Field(default=3, validation_alias="K3S_MAX_REPLICAS")
+    #: netguard 用的 image，固定 digest。不是使用者的 image —— 守門的程式不能由被守的人提供。
+    k3s_netguard_image: str = Field(
+        default="docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec",
+        validation_alias="K3S_NETGUARD_IMAGE")
 
     # SPEC §10：Run 最長 15 分鐘硬上限
     run_timeout_seconds: int = 900

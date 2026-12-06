@@ -883,6 +883,29 @@ dialog::backdrop { background: var(--bg-base); opacity: 0.8; }
   overflow-wrap: anywhere;
 }
 
+/* k3s 模式：一組常駐容器底下的 Pod 清單，佔整列 */
+.containers-pods {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+}
+
+.containers-pod {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: var(--space-2);
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+
+.containers-pod-exit { grid-column: 1 / -1; }
+
+@media (max-width: 640px) {
+  .containers-pod { grid-template-columns: minmax(0, 1fr) auto; }
+}
+
 /* ── Agent 總覽：卡片格子與選取模式（ui-contract v0.11.0 §5.7，ADR-0013）─────── */
 
 /* 工具列、格子、頁尾彼此間距 --space-4；格子不放在 .card 裡（避免卡片套卡片）。 */

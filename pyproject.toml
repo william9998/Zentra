@@ -13,6 +13,7 @@ dependencies = [
     "celery[redis]>=5.4",
     "redis>=5.2",
     "docker>=7.1",
+    "kubernetes>=31.0",   # SANDBOX_DRIVER=k3s（deploy/k3s/）
     "httpx>=0.28",
     "fastmcp>=2.14.0",
     "jsonschema>=4.23",

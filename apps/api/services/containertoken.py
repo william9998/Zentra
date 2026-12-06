@@ -105,6 +105,18 @@ def issue_sync(
     return token
 
 
+def container_has_token_sync(redis: SyncRedis, container_uuid: uuid.UUID | str) -> bool:
+    """這個容器還有沒有一把有效的 token。
+
+    Redis 被清空、重建，或主機時鐘往前跳（TTL 一次全部到期）之後會是 False。
+    這時容器還活著，但每次取工作都 401，k3s 模式下 KEDA 問數量也 401，永遠不會自己好。
+    """
+    for token in redis.smembers(container_key(container_uuid)):
+        if redis.exists(key_for(_text(token))):
+            return True
+    return False
+
+
 def revoke_container_sync(redis: SyncRedis, container_uuid: uuid.UUID | str) -> None:
     """只撤銷這一個容器的 token。**停止／重啟單一容器時用這個**，
     不要用 `revoke_agent_sync` —— 那會把同一個 Agent 的其他容器一起弄啞。"""

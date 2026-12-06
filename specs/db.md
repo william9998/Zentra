@@ -35,14 +35,14 @@ docker compose exec -T app python -m apps.api.migrations
 |---|---|---|
 | `agents` | Agent | `name` 唯一。`deleted_at` 遺留欄位，現在是硬刪 |
 | `agent_versions` | 一個版本（一個 digest） | `status` ∈ BUILDING / PUBLISHED / FAILED / SUPERSEDED。`image_ref` 原樣儲存、digest 永不改寫。partial unique：每個 `(agent_id, semver)` 最多一筆 PUBLISHED、一筆 BUILDING。`entrypoints` 是 REST / MCP / OpenAPI 的唯一 schema 來源 |
-| `runs` | 一次呼叫 | `status` 六種；`trigger` ∈ API / MCP；`timeout_seconds` 1–900；`agent_version_id` 建立時決定；`container_id` / `api_key_id` / `mcp_key_id` 可 NULL；`result_received_at` 做結果冪等 |
+| `runs` | 一次呼叫 | `status` 六種；`trigger` ∈ API / MCP；`timeout_seconds` 1–900；`agent_version_id` 建立時決定；`container_id` / `api_key_id` / `mcp_key_id` 可 NULL；`result_received_at` 做結果冪等；`sandbox_id` = 一次性沙盒的容器 id，或常駐容器取工作時自報的名字（`X-Zentra-Instance`，k3s 是 Pod 名，用來找出 Pod 死掉時一起中斷的 Run） |
 | `run_events` | Run 的事件 | `seq` 就是 SSE id。UNIQUE `(run_id, event_id)`；UNIQUE `(run_id) WHERE terminal`；`published_at` NULL = 尚未 XADD |
 | `llm_calls` | 一次 LLM 代打（含失敗） | `cost_usd` 呼叫當下算好；`credential_source` ∈ PLATFORM / AGENT；歸戶 join `runs.api_key_id` |
 | `egress_calls` | 一次外部 HTTP 或寄信（含被擋） | `kind` ∈ HTTP / EMAIL；`path` 不含 query；索引 `(agent_id, created_at DESC)`、`(run_id)` 給上限計數 |
 | `agent_llm_credentials` | Agent 的 LLM 金鑰 | Fernet `ciphertext` + `last_four` + `base_url` + `default_model` |
 | `agent_api_keys` | 下游 REST key | `key_hash`（SHA-256，唯一）+ `key_prefix`；`revoked_at` 軟撤銷 |
 | `mcp_keys` / `mcp_key_agents` | MCP key / 勾選 | 同上存雜湊；勾選 `(mcp_key_id, agent_id)`，改勾選 = 同交易刪光再插入 |
-| `agent_containers` | 常駐容器 | `status` ∈ STARTING / READY / UNHEALTHY / STOPPED / FAILED；`inflight_runs`；`restart_window_started_at` + `restarts_in_window`（FAILED 且 ≥ 3 = 已放棄）；`last_died_at` / `last_death_reason` |
+| `agent_containers` | 常駐容器 | `status` ∈ STARTING / READY / UNHEALTHY / STOPPED / FAILED；`inflight_runs`；`restart_window_started_at` + `restarts_in_window`（FAILED 且 ≥ 3 = 已放棄）；`last_died_at` / `last_death_reason`。k3s 模式一列 = 一組容器（0 到 `K3S_MAX_REPLICAS` 個 Pod，KEDA 決定），`container_id` 是那組的名字，`inflight_runs` 不用來擋容量 |
 | `agent_settings` | 設定 | `config jsonb`，明文 |
 | `agent_secrets` | 機密 | `(agent_id, name)`，Fernet |
 | `agent_egress_rules` | 白名單 | UNIQUE `(agent_id, host)`；`auth_secret_name` / `auth_header` 成對 |
@@ -77,11 +77,14 @@ Fernet 密文（`agent_secrets`、`agent_llm_credentials`）用 `ZENTRA_SECRET_K
 | `validation_token:{token}` / `validation_tokens:{version_id}` | String / Set | ≤ 600 秒 | 驗證 token | `services/validationtoken.py` |
 | `container_token:{token}` / `container_tokens:{agent_id}` / `container_tokens_of:{uuid}` | String / Set / Set | 30 天 | container token；撤銷以容器為單位（`container_tokens_of`） | `services/containertoken.py` |
 | `agent_work:{agent_id}:{version_id}` | List | 無 | 常駐容器工作佇列（一個版本一條，LPUSH / BRPOP） | `services/work.py` |
+| `k3s:resident:{uuid}` | String（JSON） | 180 秒 | k3s 模式一組常駐容器的 Pod 清單快照（含 `observed_at`）。worker 寫，api 只讀（api 沒有 kubeconfig） | `services/containers.py` |
+| `k3s:resident-refresh:{agent_id}` | String | 5 秒 | `SET NX`：Console 查容器時，同一個 Agent 5 秒內只派一次快照更新 | `services/containers.py` |
 | `sandbox:inflight` | Sorted Set | 2400 秒 | 一次性沙盒併發租約（1200 秒過期，上限 `SANDBOX_MAX_CONCURRENT`） | `apps/sandbox/manager.py` |
 | `q.run` / `q.build` | List | 無 | Celery 佇列 | `apps/worker/celery_app.py` |
 | `unacked*`、`_kombu.binding.*`、`celery-task-meta-*` | — | meta 1 天 | Celery / kombu 內部 | |
 
 - 事件：先 commit `run_events` 再 `XADD`；SSE 從 DB 依 `seq` 讀，`XREAD BLOCK 1000` 只用來被叫醒。
 - 工作項：`run_id`、`entrypoint`、`input`、`manifest`、`default_model`、`config`、`secret_names`，用 `ensure_ascii=False`。**commit 之後才 LPUSH。** 版本最後一個容器停止時 `DEL`。
+- Redis 清空或主機時鐘往前跳之後，container token 會一起消失；worker 每分鐘的存活檢查發現就重發（k3s 模式會把 Pod 逐一換新）。
 - `maxmemory-policy noeviction`；AOF 關、RDB 預設；`/data` 是匿名 volume（`docker compose down` 後會換新的）。不需要備份。
 - 除錯：`docker compose exec redis redis-cli`，用 `SCAN` 不要 `KEYS *`。

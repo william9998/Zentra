@@ -5,6 +5,7 @@
 // 它讀 agent.js 的 manifest / entrypoints / handlers，負責跟平台溝通。
 
 import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { manifest, entrypoints, handlers } from "/opt/zentra/app/agent.js";
 
 const CONTRACT = "zentra.image/v1";
@@ -27,12 +28,12 @@ function uuid7() {
 }
 
 // 4xx 直接丟錯（重送也不會變），5xx 與連線錯誤退避重試。
-async function call(method, path, token, body, attempts = 5) {
+async function call(method, path, token, body, attempts = 5, extraHeaders = {}) {
   for (let attempt = 0; ; attempt += 1) {
     try {
       const response = await fetch(`${gateway()}${path}`, {
         method,
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...extraHeaders },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       const text = await response.text();
@@ -131,29 +132,62 @@ async function execute(item, token) {
   }
 }
 
+// 健康檢查（specs/runtime.md）：k3s 每隔幾秒打 GET :8080/healthz，答不出來就換掉容器。
+// 不是回「行程還在」，是「取工作的迴圈還在動」：最近 60 秒去要過工作、名額全滿、
+// 或正在收尾，才回 200。event loop 卡死時連這裡都答不出來。
+const HEALTH_PORT = 8080;
+const STALE_AFTER_MS = 60_000;
+
 async function serve() {
   const agentId = env("ZENTRA_AGENT_ID");
   const containerToken = env("ZENTRA_CONTAINER_TOKEN");
   const max = Math.max(1, Number(process.env.ZENTRA_MAX_CONCURRENT_RUNS) || 1);
   let inflight = 0;
-  for (;;) {
+  let lastPoll = Date.now();
+  let draining = false;
+  const running = new Set();
+
+  const health = createServer((req, res) => {
+    if (req.method !== "GET" || req.url !== "/healthz") { res.writeHead(404).end(); return; }
+    const ok = draining || inflight >= max || Date.now() - lastPoll < STALE_AFTER_MS;
+    res.writeHead(ok ? 200 : 503, { "Content-Type": "text/plain" }).end(ok ? "ok\n" : "not taking work\n");
+  }).listen(HEALTH_PORT, "0.0.0.0");
+
+  // SIGTERM = 平台要收掉這個容器（k3s 縮減時）。做完再走：不再取新工作，
+  // 正在掛的那次長輪詢讓它回來（中途斷掉的話，已被取出的那筆會沒人接），手上的 Run 做完才退出。
+  const drain = () => {
+    if (!draining) console.log(`[zentra] SIGTERM: finishing ${inflight} run(s), taking no new work`);
+    draining = true;
+  };
+  process.on("SIGTERM", drain);
+  process.on("SIGINT", drain);
+
+  while (!draining) {
     if (inflight >= max) { await sleep(50); continue; }
     let response;
     try {
-      response = await call("GET", `/agents/${agentId}/work`, containerToken, undefined, 1);
+      // 自報名字（k3s 是 Pod 名）：同一組容器共用 token，平台靠它知道哪筆 Run 在哪個容器裡。
+      const instance = process.env.HOSTNAME ? { "X-Zentra-Instance": process.env.HOSTNAME.slice(0, 80) } : {};
+      response = await call("GET", `/agents/${agentId}/work`, containerToken, undefined, 1, instance);
     } catch (error) {
+      lastPoll = Date.now();
       console.error("[zentra] taking work failed:", error.message);
       await sleep(2000);
       continue;
     }
+    lastPoll = Date.now();
     if (response.status === 204 || !response.body) continue;
     const item = response.body;
     console.log(`[zentra] picked up run ${item.run_id}`);
     inflight += 1;
-    execute(item, item.run_token)
+    const task = execute(item, item.run_token)
       .catch((error) => console.error(`[zentra] reporting run ${item.run_id} failed:`, error))
-      .finally(() => { inflight -= 1; });
+      .finally(() => { inflight -= 1; running.delete(task); });
+    running.add(task);
   }
+  await Promise.all(running);
+  health.close();
+  console.log("[zentra] drained, exiting");
 }
 
 async function run() {

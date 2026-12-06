@@ -1,0 +1,59 @@
+# Zentra 開發用 k3s（Lima VM `zentra-k3s`）。用 deploy/k3s/up.sh 建立，不要直接 limactl create。
+#
+# 網路：VM 用 Lima 預設的 user-mode 網路。VM 裡的 192.168.5.2（host.lima.internal）
+# 就是主機的 127.0.0.1，所以 compose 發布在主機上的 port 都連得到：
+#   app      192.168.5.2:8000   ← agent 容器唯一准連的對端（NetworkPolicy）
+#   registry 192.168.5.2:6000   ← 只有 containerd 拉 image 用，容器本身被擋
+#   postgres 192.168.5.2:5432 / redis 192.168.5.2:6379 ← 連得到，靠 NetworkPolicy 擋
+# 「只准連 app」完全靠 manifests/20-network.yaml，這一層不能拿掉。
+minimumLimaVersion: 1.1.0
+base: template://_images/ubuntu-lts
+cpus: 4
+memory: 8GiB
+disk: 40GiB
+mounts: []
+containerd:
+  system: false
+  user: false
+# 主機上已有別的 k3s VM 占用 6443，這台用 16443。
+portForwards:
+- guestPort: 16443
+  hostIP: 127.0.0.1
+  hostPort: 16443
+- guestPortRange: [1, 65535]
+  ignore: true
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    mkdir -p /etc/rancher/k3s
+    # image_ref 寫的是主機視角的 localhost:6000；在 VM 裡把它導到主機的 registry。
+    cat > /etc/rancher/k3s/registries.yaml <<'EOF'
+    mirrors:
+      "localhost:6000":
+        endpoint:
+          - "http://192.168.5.2:6000"
+    EOF
+    if [ ! -d /var/lib/rancher/k3s ]; then
+      curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="v1.31.4+k3s1" INSTALL_K3S_EXEC="server \
+        --write-kubeconfig-mode 644 \
+        --https-listen-port 16443 \
+        --tls-san host.docker.internal --tls-san 127.0.0.1 \
+        --disable traefik --disable servicelb \
+        --kubelet-arg=pod-max-pids=256" sh -
+    fi
+probes:
+- script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    if ! timeout 60s bash -c "until test -f /etc/rancher/k3s/k3s.yaml; do sleep 3; done"; then
+      echo >&2 "k3s is not running yet"
+      exit 1
+    fi
+  hint: |
+    看 log：limactl shell zentra-k3s sudo journalctl -u k3s
+copyToHost:
+- guest: "/etc/rancher/k3s/k3s.yaml"
+  host: "{{.Dir}}/copied-from-guest/kubeconfig.yaml"
+  deleteOnStop: true

@@ -13,6 +13,7 @@ import importlib.util
 import inspect
 import os
 import secrets
+import signal
 import time
 import traceback
 import uuid
@@ -303,13 +304,70 @@ async def run() -> None:
         )
 
 
+#: 健康檢查的 port（specs/runtime.md §2 `serve`）。k3s 每隔幾秒打 `GET /healthz`，答不出來就換掉容器。
+HEALTH_PORT = 8080
+#: 多久沒去要工作就算卡住。長輪詢最多 25 秒，60 秒 ≈ 錯過兩次以上。
+STALE_AFTER_SECONDS = 60
+
+
+class _Liveness:
+    """`/healthz` 回報的內容：**不是「行程還在」，是「取工作的迴圈還在動」。**
+
+    只回「我還活著」沒有用 —— 卡住的程式常常還能回 200。所以：
+      · 最近 60 秒內去要過工作（含 204、含連線失敗後的重試）→ 健康
+      · 名額全滿，正在等 Run 做完才會再去要 → 健康
+      · 收到 SIGTERM、正在把手上的 Run 做完 → 健康（不然 k3s 會在收尾途中把它殺掉）
+    event loop 被卡死時連 `/healthz` 都答不出來，k3s 一樣會發現。
+    """
+
+    def __init__(self, gate: asyncio.Semaphore) -> None:
+        self._gate = gate
+        self.last_poll = time.monotonic()
+        self.draining = False
+
+    def healthy(self) -> bool:
+        return (self.draining or self._gate.locked()
+                or time.monotonic() - self.last_poll < STALE_AFTER_SECONDS)
+
+
+async def _serve_health(state: _Liveness) -> asyncio.base_events.Server:
+    """極小的 HTTP 伺服器，只認 `GET /healthz`。不用框架：image 裡不該為了這個多裝套件。"""
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            request_line = await asyncio.wait_for(reader.readline(), 5)
+            while True:                                   # 讀掉 header，不使用
+                header = await asyncio.wait_for(reader.readline(), 5)
+                if header in (b"\r\n", b"\n", b""):
+                    break
+            if not request_line.startswith(b"GET /healthz"):
+                status, body = "404 Not Found", b"not found\n"
+            elif state.healthy():
+                status, body = "200 OK", b"ok\n"
+            else:
+                status, body = "503 Service Unavailable", b"not taking work\n"
+            writer.write(f"HTTP/1.1 {status}\r\nContent-Type: text/plain\r\n"
+                         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            await writer.drain()
+        except Exception:                                 # noqa: BLE001 —— 壞掉的請求不影響取工作
+            pass
+        finally:
+            writer.close()
+
+    return await asyncio.start_server(handle, "0.0.0.0", HEALTH_PORT)
+
+
 async def serve() -> None:
     """常駐模式（ZEN-015 / ADR-0012）：long-poll 取工作，同時處理多個 Run。
 
     ## 為什麼這樣寫
 
-    **容器只會主動打 Gateway，不監聽任何 port。** 這讓 L1 的
-    「沙盒只有一個對外方向」在常駐模式下仍然成立 —— 網路拓撲一個字都沒改。
+    **容器主動打 Gateway 取工作，平台不推。** 唯一監聽的是 `:8080/healthz`，
+    只回健康狀態，網路規則只准 k3s 自己來打（見 `_Liveness`）。
+
+    **收到 SIGTERM 要「做完再走」**：不再取新工作，正在掛的那次長輪詢讓它回來
+    （中途斷掉的話，平台已經從佇列拿出來的那筆會沒人接），拿到的照樣做完，
+    手上的 Run 全部回報後才 exit 0。k3s 縮減容器時就是這樣通知的。
 
     **每個 Run 的 token 跟著工作項進來**，不在 env 裡（那裡只有 container token，
     它唯一能做的事是取工作）。token 傳進 `_execute` 的參數，
@@ -325,10 +383,24 @@ async def serve() -> None:
 
     work_url = f"{gateway}/agents/{agent_id}/work"
     poll_auth = {"Authorization": f"Bearer {container_token}"}
+    # 自報名字（k3s 是 Pod 名）：同一組容器共用 token，平台靠它知道哪筆 Run 在哪個容器裡。
+    if os.environ.get("HOSTNAME"):
+        poll_auth["X-Zentra-Instance"] = os.environ["HOSTNAME"][:80]
     # 同時最多幾個 Run。這是 ADR-0012 的 N —— 滿了就不再取工作，
     # 讓工作留在佇列裡由別的容器（或稍後的自己）處理。
     gate = asyncio.Semaphore(max_concurrent)
     inflight: set[asyncio.Task] = set()
+    state = _Liveness(gate)
+    health = await _serve_health(state)
+
+    def drain() -> None:
+        if not state.draining:
+            print(f"[zentra] SIGTERM: finishing {len(inflight)} run(s), taking no new work", flush=True)
+        state.draining = True
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, drain)
 
     async def handle(client: httpx.AsyncClient, item: dict[str, Any]) -> None:
         run_id = item["run_id"]
@@ -373,19 +445,24 @@ async def serve() -> None:
 
     # timeout=None：long-poll 會掛在那裡等，不能讓 client 自己先逾時。
     async with httpx.AsyncClient(timeout=None, trust_env=False) as client:
-        while True:
+        while not state.draining:
             # 滿載時先等一個位置再去取，不然取到了也沒人跑。
             await gate.acquire()
+            if state.draining:
+                gate.release()
+                break
             try:
                 response = await client.get(work_url, headers=poll_auth)
             except Exception as exc:              # noqa: BLE001
+                state.last_poll = time.monotonic()
                 gate.release()
                 # 取工作失敗通常是 Gateway 重啟或網路抖動 —— 退避後重試，
-                # **不要退出**：退出的容器沒有人會自動拉回來（restart_policy=no）。
+                # **不要退出**：Docker 模式下退出的容器要等 60 秒存活檢查才會被拉回來。
                 print(f"[zentra] taking work failed: {type(exc).__name__}: {exc}", flush=True)
                 await asyncio.sleep(2)
                 continue
 
+            state.last_poll = time.monotonic()
             if response.status_code == 204:       # 逾時，沒有工作
                 gate.release()
                 continue
@@ -400,6 +477,12 @@ async def serve() -> None:
             task = asyncio.create_task(handle(client, item))
             inflight.add(task)
             task.add_done_callback(inflight.discard)
+
+        # 收尾：手上的 Run 全部做完、回報完才退出。
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
+        health.close()
+        print("[zentra] drained, exiting", flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:

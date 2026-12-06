@@ -28,7 +28,7 @@ notifications:
     includereferences: true
   endpoints:
     - name: zentra-app
-      url: http://app:8000/internal/registry/events
+      url: http://app:8001/internal/registry/events
       timeout: 5s
       threshold: 5
       backoff: 2s

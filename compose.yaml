@@ -79,16 +79,23 @@ services:
     # 單一行程最多吃滿一顆 CPU。長輸入壓測時它是瓶頸（容器反而閒著）。
     # 預設 2：4 核心的主機上 2 和 4 一樣快（再多就換 Postgres 卡住），2 少用約 250 MB。
     # 每個行程有自己的 DB 連線池 —— 總數要低於 Postgres 的 100（見 specs/db.md）。
-    command: ["uvicorn", "apps.api.main:app", "--host", "0.0.0.0", "--port", "8000",
-              "--workers", "${APP_WORKERS:-2}"]
+    # 兩個入口（apps/api/serve.py）：8000 給人和外部程式（/v1、/mcp、Console），
+    # 8001 只有 /internal/*，給容器與 registry 通知。容器碰不到沒有認證的 /v1。
+    command: ["python", "-m", "apps.api.serve"]
     environment:
+      APP_WORKERS: ${APP_WORKERS:-2}
+      # Docker 模式：從沙盒網段連進 8000 一律拒絕。要和下面 zentra-sandbox-net 的 subnet 一致。
+      SANDBOX_SUBNET: ${SANDBOX_SUBNET:-172.24.0.0/16}
       ZENTRA_ENV: ${ZENTRA_ENV:-dev}
       DATABASE_URL: ${DATABASE_URL:-postgresql://zentra:zentra@postgres:5432/zentra}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       SANDBOX_NETWORK: ${SANDBOX_NETWORK:-zentra-sandbox-net}
+      # docker | k3s：誰管 agent 容器（deploy/k3s/README.md）。app 與 worker 要設成同一個值。
+      SANDBOX_DRIVER: ${SANDBOX_DRIVER:-docker}
+      # 容器走 8001（只有 /internal/*）。
       # ⚠️ 本機若有 .env 且設了這一行，它會蓋掉這裡的預設值。服務改名時要一起改，
       #    否則沙盒會拿到指向舊名字的 gateway，Run 會 FAILED 且沒有任何事件。
-      SANDBOX_GATEWAY_URL: ${SANDBOX_GATEWAY_URL:-http://app:8000/internal}
+      SANDBOX_GATEWAY_URL: ${SANDBOX_GATEWAY_URL:-http://app:8001/internal}
       SANDBOX_MAX_CONCURRENT: ${SANDBOX_MAX_CONCURRENT:-10}
       # 常駐容器：一個版本一個，同時最多 N 個 Run，多的在 Redis 排隊。
       # N 個 Run 共用容器的 2 GB —— 調大 N 前先想每個 Run 吃多少記憶體。
@@ -113,7 +120,8 @@ services:
     env_file:
       - path: .env
         required: false
-    ports: ["8000:8000"]
+    # 8001 只綁主機的 127.0.0.1：k3s 的 Lima VM 從 192.168.5.2 連到的就是主機的 127.0.0.1。
+    ports: ["8000:8000", "127.0.0.1:8001:8001"]
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -135,7 +143,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql://zentra:zentra@postgres:5432/zentra}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       SANDBOX_NETWORK: ${SANDBOX_NETWORK:-zentra-sandbox-net}
-      SANDBOX_GATEWAY_URL: ${SANDBOX_GATEWAY_URL:-http://app:8000/internal}
+      SANDBOX_DRIVER: ${SANDBOX_DRIVER:-docker}
+      SANDBOX_GATEWAY_URL: ${SANDBOX_GATEWAY_URL:-http://app:8001/internal}
       SANDBOX_MAX_CONCURRENT: ${SANDBOX_MAX_CONCURRENT:-10}
       # 常駐容器：一個版本一個，同時最多 N 個 Run，多的在 Redis 排隊。
       # N 個 Run 共用容器的 2 GB —— 調大 N 前先想每個 Run 吃多少記憶體。
@@ -143,6 +152,10 @@ services:
       RUN_QUEUE_TIMEOUT_SECONDS: ${RUN_QUEUE_TIMEOUT_SECONDS:-3600}
       CONTAINER_IDLE_TIMEOUT_SECONDS: ${CONTAINER_IDLE_TIMEOUT_SECONDS:-1800}
       CONTAINER_START_TIMEOUT_SECONDS: ${CONTAINER_START_TIMEOUT_SECONDS:-180}
+      # k3s 模式（SANDBOX_DRIVER=k3s）：Pod 從 Lima VM 看 app 的容器入口是 192.168.5.2:8001。
+      K3S_GATEWAY_URL: ${K3S_GATEWAY_URL:-http://192.168.5.2:8001/internal}
+      K3S_ISOLATION_PROBE: ${K3S_ISOLATION_PROBE:-192.168.5.2:6379}
+      K3S_KUBECONFIG: /run/secrets/zentra_kubeconfig
       # 內部 Registry 的兩個視角：image_ref 寫的是主機看到的位址，
       # worker 刪 manifest 時是從 zentra-net 裡面打（ADR-0013）。
       INTERNAL_REGISTRY_HOST: ${INTERNAL_REGISTRY_HOST:-localhost:6000}
@@ -165,6 +178,9 @@ services:
       - source: zentra_registry_auth
         target: zentra_registry_auth
         mode: 0400
+      - source: zentra_kubeconfig
+        target: zentra_kubeconfig
+        mode: 0400
     networks: [zentra-net]
 
 networks:
@@ -173,6 +189,10 @@ networks:
   zentra-sandbox-net:
     name: zentra-sandbox-net
     internal: true                         # L1：沒有對外路由。唯一對端是 app
+    # 固定網段：app 用它認出「從沙盒來的連線」，拒絕它們進 8000（SANDBOX_SUBNET）。
+    ipam:
+      config:
+        - subnet: ${SANDBOX_SUBNET:-172.24.0.0/16}
 
 volumes:
   pgdata:
@@ -186,3 +206,7 @@ secrets:
   # outside the repository with ZENTRA_REGISTRY_AUTH_FILE on the compose host.
   zentra_registry_auth:
     file: ${ZENTRA_REGISTRY_AUTH_FILE:-docker/registry-auth.empty.json}
+  # k3s 模式：deploy/k3s/up.sh 產生的 kubeconfig（只有 zentra-agents namespace 的權限）。
+  # Docker 模式用空檔即可。用 k3s 時在 .env 設 ZENTRA_KUBECONFIG_FILE=deploy/k3s/kubeconfig.worker。
+  zentra_kubeconfig:
+    file: ${ZENTRA_KUBECONFIG_FILE:-docker/empty.kubeconfig}

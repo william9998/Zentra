@@ -29,6 +29,20 @@ LIVE_STATUSES = ("STARTING", "READY", "UNHEALTHY")
 RESTART_WINDOW_SECONDS = 600
 MAX_RESTARTS_IN_WINDOW = 3
 
+#: k3s 模式：worker 把每組常駐容器的 Pod 清單寫進 Redis，api 只讀這份（api 沒有 kubeconfig）。
+#: 每分鐘的存活檢查會寫；Console 開著時另外最多每 SNAPSHOT_REFRESH_SECONDS 秒補一次。
+SNAPSHOT_TTL_SECONDS = 180
+SNAPSHOT_REFRESH_SECONDS = 5
+
+
+def resident_snapshot_key(container_uuid) -> str:
+    return f"k3s:resident:{container_uuid}"
+
+
+def snapshot_refresh_key(agent_id) -> str:
+    """同一個 Agent 的快照更新，SNAPSHOT_REFRESH_SECONDS 秒內只派一次。"""
+    return f"k3s:resident-refresh:{agent_id}"
+
 
 async def given_up_container(
     conn: asyncpg.Connection, version_id: uuid.UUID,
@@ -286,11 +300,14 @@ async def attribute_run(
 
 async def start_taken_run(
     conn: asyncpg.Connection, taker_uuid: uuid.UUID, run_id: str | None,
+    *, instance: str | None = None,
 ) -> Run | None:
     """容器取走一筆工作：把 Run 從 SCHEDULING 轉成 RUNNING 並開始計時。
 
     排隊中的 Run 維持 SCHEDULING、沒有 `started_at` —— **被容器取走這一刻才開始算逾時**，
-    排隊時間不算。回 `None` 表示這筆工作已經不該跑（例如排隊太久被收成 FAILED），
+    排隊時間不算。`instance` 是取走它的那個容器自報的名字（`X-Zentra-Instance`，
+    k3s 是 Pod 名），記進 `runs.sandbox_id`：同一組容器共用一把 token，
+    某個 Pod 死掉時要靠它找出是哪幾筆跟著中斷。回 `None` 表示這筆工作已經不該跑（例如排隊太久被收成 FAILED），
     呼叫端丟掉它、繼續取下一筆。狀態與 run.status 事件同一個交易寫入。
     """
     from apps.api.services.events import lock_run, status_event
@@ -309,8 +326,9 @@ async def start_taken_run(
         return None
     await attribute_run(conn, taker_uuid, run_id)
     rec = await conn.fetchrow(
-        f"UPDATE runs SET status = $2, started_at = $3 WHERE id = $1 RETURNING {Run.returning()}",
-        rid, str(RunStatus.RUNNING), datetime.now(UTC),
+        f"UPDATE runs SET status = $2, started_at = $3, sandbox_id = COALESCE($4, sandbox_id) "
+        f"WHERE id = $1 RETURNING {Run.returning()}",
+        rid, str(RunStatus.RUNNING), datetime.now(UTC), instance,
     )
     started = Run.from_row(rec)
     await status_event(conn, started)

@@ -6,7 +6,6 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-import docker
 from psycopg.types.json import Jsonb
 from redis import Redis
 
@@ -15,8 +14,7 @@ from apps.api.enums import AgentVersionStatus, ErrorCode
 from apps.api.rows import AgentVersion
 from apps.api.services import validationtoken
 from apps.sandbox.drivers.base import SandboxHandle
-from apps.sandbox.drivers.docker_driver import DockerSandboxDriver
-from apps.sandbox.manager import SandboxManager
+from apps.sandbox.manager import SandboxManager, build_manager
 from apps.worker import db
 from apps.worker.celery_app import celery_app
 
@@ -26,12 +24,7 @@ _CLAIM_LEASE = timedelta(minutes=10)
 
 
 def _manager(redis: Redis) -> SandboxManager:
-    return SandboxManager(
-        DockerSandboxDriver(docker.from_env()), redis,
-        network=settings.sandbox_network,
-        gateway_url=settings.sandbox_gateway_url,
-        max_concurrent=settings.sandbox_max_concurrent,
-    )
+    return build_manager(redis, settings)
 
 
 def _build_error(message: str, stage: str) -> dict:
