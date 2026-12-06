@@ -873,6 +873,240 @@ export async function createRun(agentId, body) {
 
 // ---- 登入（apps/api/auth.py）----
 
+// ---- Application（specs/application.md）----
+
+/** apps/api/enums.py::DeploymentStatus。 */
+export const DEPLOYMENT_STATUS = Object.freeze({
+  PENDING: 'PENDING',
+  IN_PROGRESS: 'IN_PROGRESS',
+  SUCCEEDED: 'SUCCEEDED',
+  FAILED: 'FAILED',
+  SUPERSEDED: 'SUPERSEDED',
+});
+
+export const isDeploymentDone = (status) => status === DEPLOYMENT_STATUS.SUCCEEDED
+  || status === DEPLOYMENT_STATUS.FAILED || status === DEPLOYMENT_STATUS.SUPERSEDED;
+
+/** spec 原樣保留（它本來就是使用者寫的 JSON，編輯時要原樣送回去）。 */
+function viewAppSpec(raw) {
+  return raw && typeof raw === 'object' ? raw : {};
+}
+
+function viewRevision(raw) {
+  if (!raw) return null;
+  return {
+    revisionId: raw.revision_id,
+    number: raw.revision,
+    imageRef: raw.image_ref,
+    digest: raw.digest,
+    platforms: Array.isArray(raw.platforms) ? raw.platforms : [],
+    spec: viewAppSpec(raw.spec),
+    createdAt: toDate(raw.created_at),
+  };
+}
+
+function viewDeploymentFailure(raw) {
+  const error = viewError(raw);
+  if (!error) return null;
+  const details = error.details || {};
+  return {
+    ...error,
+    stage: typeof details.stage === 'string' ? details.stage : null,
+    pods: Array.isArray(details.pods) ? details.pods.map((pod) => ({
+      pod: pod.pod,
+      phase: pod.phase,
+      restarts: pod.restarts,
+      waiting: pod.waiting,
+      lastExit: pod.last_exit ? { code: pod.last_exit.code, reason: pod.last_exit.reason } : null,
+      logTail: typeof pod.log_tail === 'string' ? pod.log_tail : '',
+    })) : [],
+  };
+}
+
+function viewDeployment(raw) {
+  return {
+    deploymentId: raw.deployment_id,
+    applicationName: raw.application_name,
+    revision: raw.revision,
+    imageRef: raw.image_ref,
+    requestedImage: raw.requested_image,
+    previousRevision: raw.previous_revision,
+    status: raw.status,
+    error: viewDeploymentFailure(raw.error),
+    actor: raw.actor,
+    createdAt: toDate(raw.created_at),
+    startedAt: toDate(raw.started_at),
+    finishedAt: toDate(raw.finished_at),
+  };
+}
+
+function viewApplication(raw) {
+  return {
+    applicationId: raw.application_id,
+    name: raw.name,
+    type: raw.type,
+    description: raw.description,
+    spec: viewAppSpec(raw.spec),
+    endpoint: raw.endpoint,
+    liveRevision: viewRevision(raw.live_revision),
+    latestDeployment: raw.latest_deployment ? viewDeployment(raw.latest_deployment) : null,
+    deleting: raw.deleting === true,
+    createdAt: toDate(raw.created_at),
+    updatedAt: toDate(raw.updated_at),
+  };
+}
+
+const appPath = (ref) => '/applications/' + encodeURIComponent(ref);
+
+export async function listApplications() {
+  const raw = await req('/applications?limit=100');
+  return (raw && raw.items ? raw.items : []).map(viewApplication);
+}
+
+export async function getApplication(ref) {
+  return viewApplication(await req(appPath(ref)));
+}
+
+/** values: { name, type, description, port, healthPath }。其餘 spec 欄位用預設，之後在詳細頁改。 */
+export async function createApplication(values) {
+  const spec = { port: values.port };
+  if (values.healthPath) spec.health_path = values.healthPath;
+  const body = { name: values.name, type: values.type, spec };
+  if (values.description) body.description = values.description;
+  return viewApplication(await req('/applications', jsonPost(body)));
+}
+
+export async function updateApplication(ref, changes) {
+  const body = {};
+  if ('description' in changes) body.description = changes.description;
+  if ('spec' in changes) body.spec = changes.spec;
+  return viewApplication(await req(appPath(ref), jsonPatch(body)));
+}
+
+export async function deleteApplication(ref) {
+  return viewApplication(await req(appPath(ref), { method: 'DELETE' }));
+}
+
+export async function deployApplication(ref, imageRef) {
+  return viewDeployment(await req(appPath(ref) + '/deployments', jsonPost({ image_ref: imageRef })));
+}
+
+/** revision 省略 = 上一個上線成功過的版本。 */
+export async function rollbackApplication(ref, revision) {
+  const body = revision ? { revision } : {};
+  return viewDeployment(await req(appPath(ref) + '/rollback', jsonPost(body)));
+}
+
+export async function listDeployments(ref) {
+  const raw = await req(appPath(ref) + '/deployments?limit=20');
+  return (raw && raw.items ? raw.items : []).map(viewDeployment);
+}
+
+export async function getDeployment(deploymentId) {
+  return viewDeployment(await req('/deployments/' + encodeURIComponent(deploymentId)));
+}
+
+export async function listRevisions(ref) {
+  const raw = await req(appPath(ref) + '/revisions?limit=50');
+  return (raw && raw.items ? raw.items : []).map(viewRevision);
+}
+
+function viewAppSecret(raw) {
+  return {
+    name: raw.name,
+    usedBy: Array.isArray(raw.used_by) ? raw.used_by : [],
+    createdAt: toDate(raw.created_at),
+    updatedAt: toDate(raw.updated_at),
+  };
+}
+
+export async function listAppSecrets(ref) {
+  const raw = await req(appPath(ref) + '/secrets');
+  return (raw && raw.items ? raw.items : []).map(viewAppSecret);
+}
+
+export async function putAppSecret(ref, name, value) {
+  return viewAppSecret(await req(appPath(ref) + '/secrets/' + encodeURIComponent(name), jsonPut({ value })));
+}
+
+export async function deleteAppSecret(ref, name) {
+  await req(appPath(ref) + '/secrets/' + encodeURIComponent(name), { method: 'DELETE' });
+}
+
+/** 409 時被誰用（環境變數名）。 */
+export function viewAppSecretUsers(error) {
+  const users = error && error.details && error.details.used_by;
+  return Array.isArray(users) ? users.map(String) : [];
+}
+
+export async function getAppStatus(ref) {
+  const raw = await req(appPath(ref) + '/status');
+  return {
+    liveRevision: raw.live_revision,
+    replicas: raw.replicas,
+    readyReplicas: raw.ready_replicas,
+    updatedReplicas: raw.updated_replicas,
+    pods: (raw.pods || []).map((pod) => ({
+      pod: pod.pod,
+      revision: pod.revision,
+      phase: pod.phase,
+      ready: pod.ready === true,
+      restarts: pod.restarts,
+      waiting: pod.waiting,
+      lastExit: pod.last_exit ? { code: pod.last_exit.code, reason: pod.last_exit.reason } : null,
+      startedAt: toDate(pod.started_at),
+    })),
+    events: (raw.events || []).map((event) => ({
+      reason: event.reason,
+      message: event.message,
+      object: event.object,
+      count: event.count,
+      lastSeen: toDate(event.last_seen),
+    })),
+    observedAt: toDate(raw.observed_at),
+  };
+}
+
+export async function getAppLogs(ref, query = {}) {
+  const params = new URLSearchParams();
+  params.set('tail', String(query.tail || 200));
+  if (query.previous) params.set('previous', 'true');
+  const raw = await req(appPath(ref) + '/logs?' + params.toString());
+  return (raw.pods || []).map((pod) => ({
+    pod: pod.pod,
+    revision: pod.revision,
+    previous: pod.previous === true,
+    text: typeof pod.text === 'string' ? pod.text : '',
+    truncated: pod.truncated === true,
+    error: pod.error,
+  }));
+}
+
+function viewRegistry(raw) {
+  return {
+    registryId: raw.registry_id,
+    host: raw.host,
+    username: raw.username,
+    lastFour: raw.password_last_four,
+    updatedAt: toDate(raw.updated_at),
+  };
+}
+
+export async function listRegistries() {
+  const raw = await req('/registries');
+  return (raw && raw.items ? raw.items : []).map(viewRegistry);
+}
+
+export async function createRegistry(values) {
+  return viewRegistry(await req('/registries', jsonPost({
+    host: values.host, username: values.username, password: values.password,
+  })));
+}
+
+export async function deleteRegistry(registryId) {
+  await req('/registries/' + encodeURIComponent(registryId), { method: 'DELETE' });
+}
+
 function viewSession(raw) {
   return { authRequired: raw.auth_required === true, authenticated: raw.authenticated === true };
 }

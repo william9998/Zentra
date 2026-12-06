@@ -1,0 +1,62 @@
+# 範例：每次推到 main，建 image、推到 GHCR、部署成 Zentra Application。
+#
+# 用法：把這個檔案放到你自己 repo 的 .github/workflows/，zentra-deploy.sh 放到 .github/scripts/。
+# 在 repo 的 Settings → Secrets and variables → Actions 設定：
+#   secrets.ZENTRA_URL           平台位址，例 https://zentra.example.com（GitHub 的 runner 要連得到）
+#   secrets.ZENTRA_ADMIN_TOKEN   平台的 ZENTRA_ADMIN_TOKEN
+#   vars.ZENTRA_APP              Application 名稱（先在 Console 或 POST /v1/applications 建好）
+# image 是私有的話，平台要先存一組 ghcr.io 的唯讀憑證（Console 的 Applications 頁 → 私有 registry）。
+#
+# 細節見 examples/github-actions/README.md 與 specs/application.md。
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# 同一個分支同時只跑一次；新的 push 進來就取消舊的（平台本身也只會部署最新的那筆）。
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write   # 推 image 到 GHCR
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # GHCR 的名稱一定要小寫。
+      - id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      # 兩種架構都建：平台的 k3s 節點是什麼架構都能跑（架構不符會在部署時直接失敗）。
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.name.outputs.image }}:${{ github.sha }}
+
+      # 用 digest 部署：部署的一定是剛建好的這一個。commit SHA 當 Idempotency-Key：重跑不會重複部署。
+      - name: Deploy to Zentra
+        env:
+          ZENTRA_URL: ${{ secrets.ZENTRA_URL }}
+          ZENTRA_ADMIN_TOKEN: ${{ secrets.ZENTRA_ADMIN_TOKEN }}
+        run: |
+          bash .github/scripts/zentra-deploy.sh "${{ vars.ZENTRA_APP }}" \
+            "${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}" "${{ github.sha }}"

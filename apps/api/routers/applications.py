@@ -9,25 +9,37 @@
 """
 
 import asyncio
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Header, Query, Request
+from fastapi import APIRouter, Header, Query, Request, Response
 
 from apps.api import db
 from apps.api.auth import actor
 from apps.api.config import get_settings
+from apps.api.enums import ErrorCode
+from apps.api.errors import ZentraError, not_found
 from apps.api.schemas import (
     ApplicationListResponse,
+    ApplicationLogsResponse,
     ApplicationResponse,
     ApplicationRevisionListResponse,
+    ApplicationSecretListResponse,
+    ApplicationSecretRequest,
+    ApplicationSecretResponse,
+    ApplicationStatusResponse,
     CreateApplicationRequest,
     CreateDeploymentRequest,
     DeploymentListResponse,
     DeploymentResponse,
+    RollbackRequest,
     UpdateApplicationRequest,
 )
 from apps.api.services import applications as service
 from apps.api.services import oci, registries
-from apps.api.tasks import dispatch_app_deploy, dispatch_app_teardown
+from apps.api.tasks import dispatch_app_deploy, dispatch_app_teardown, inspect_app
+
+#: 等 worker 回報 k3s 實況最多幾秒。
+INSPECT_TIMEOUT_SECONDS = 15
 
 router = APIRouter(prefix="/v1/applications", tags=["applications"])
 deployments_router = APIRouter(prefix="/v1/deployments", tags=["applications"])
@@ -136,6 +148,98 @@ async def list_revisions(
         rows, next_cursor = await service.list_revisions(conn, app, limit=limit, cursor=cursor)
     return ApplicationRevisionListResponse(
         items=[service.revision_view(row) for row in rows], next_cursor=next_cursor)
+
+
+@router.post("/{app_ref}/rollback", status_code=202, response_model=DeploymentResponse)
+async def rollback(
+    app_ref: str,
+    request: Request,
+    body: RollbackRequest | None = None,
+    idempotency_key: str | None = Header(default=None, max_length=128),
+) -> DeploymentResponse:
+    """把以前的版本重新帶上線。就是一筆新的部署（202，用 `GET /v1/deployments/{id}` 看進度），
+    同樣是新的先起來、通過健康檢查才換。不帶 `revision` = 回到上一個上線成功過的版本。機密用現在的值。"""
+    revision = body.revision if body is not None else None
+    async with db.transaction() as conn:
+        app = await service.load(conn, app_ref, for_update=True)
+        row, created = await service.create_rollback(
+            conn, app, revision_number=revision, idempotency_key=idempotency_key,
+            actor=actor(request.scope.get("headers") or [], get_settings().admin_token))
+        view = (await service.deployment_views(conn, app, [row]))[0]
+    if created:
+        await asyncio.to_thread(dispatch_app_deploy, str(row.id))
+    return view
+
+
+# ── 機密 ───────────────────────────────────────────────────────────────
+
+
+@router.get("/{app_ref}/secrets", response_model=ApplicationSecretListResponse)
+async def list_secrets(app_ref: str) -> ApplicationSecretListResponse:
+    """只有名稱與誰在用，沒有值。"""
+    async with db.connection() as conn:
+        app = await service.load(conn, app_ref)
+        rows = await service.list_secrets(conn, app)
+    return ApplicationSecretListResponse(items=[service.secret_view(app, row) for row in rows])
+
+
+@router.put("/{app_ref}/secrets/{name}", response_model=ApplicationSecretResponse)
+async def put_secret(app_ref: str, name: str, body: ApplicationSecretRequest) -> ApplicationSecretResponse:
+    """建立或換值。**下一次部署起生效**，正在跑的容器不受影響（要立刻生效就重新部署同一個 image）。"""
+    async with db.transaction() as conn:
+        app = await service.load(conn, app_ref, for_update=True)
+        return service.secret_view(app, await service.put_secret(conn, app, name, body.value))
+
+
+@router.delete("/{app_ref}/secrets/{name}", status_code=204)
+async def delete_secret(app_ref: str, name: str) -> Response:
+    """還被 Application 的 spec 引用 → 409。"""
+    async with db.transaction() as conn:
+        app = await service.load(conn, app_ref, for_update=True)
+        await service.delete_secret(conn, app, name)
+    return Response(status_code=204)
+
+
+# ── k3s 上的實況 ───────────────────────────────────────────────────────
+
+
+async def _inspect(app_ref: str, kind: str, params: dict) -> tuple[object, dict]:
+    async with db.connection() as conn:
+        app = await service.load(conn, app_ref)
+    result = await asyncio.to_thread(inspect_app, app.name, kind, params, timeout=INSPECT_TIMEOUT_SECONDS)
+    if result is None:
+        raise ZentraError(ErrorCode.SANDBOX_ERROR, "the worker did not answer in time; try again", 503)
+    error = result.get("error")
+    if error:
+        if error.get("reason") == "POD_NOT_FOUND":
+            raise not_found("pod")
+        raise ZentraError(ErrorCode.SANDBOX_ERROR, error.get("message") or "cannot read k3s", 503,
+                          details={"reason": error.get("reason")})
+    return app, result
+
+
+@router.get("/{app_ref}/status", response_model=ApplicationStatusResponse)
+async def get_status(app_ref: str) -> ApplicationStatusResponse:
+    """k3s 上現在實際在跑什麼：副本數、每個 Pod（哪個版本、就緒沒、重啟幾次、上次為什麼結束）、最近的警告。"""
+    app, result = await _inspect(app_ref, "status", {})
+    async with db.connection() as conn:
+        live = await service.live_revision_number(conn, app)
+    return ApplicationStatusResponse(application_name=app.name, live_revision=live,
+                                     observed_at=datetime.now(UTC), **result["status"])
+
+
+@router.get("/{app_ref}/logs", response_model=ApplicationLogsResponse)
+async def get_logs(
+    app_ref: str,
+    tail: int = Query(default=200, ge=1, le=2000),
+    since_seconds: int | None = Query(default=None, ge=1, le=7 * 24 * 3600),
+    previous: bool = False,
+    pod: str | None = Query(default=None, max_length=253),
+) -> ApplicationLogsResponse:
+    """每個 Pod 最後 `tail` 行（帶時間戳）。`previous=true` 看上一次（已經掛掉的）容器，查當機原因用。"""
+    params = {"tail": tail, "since_seconds": since_seconds, "previous": previous, "pod": pod}
+    app, result = await _inspect(app_ref, "logs", params)
+    return ApplicationLogsResponse(application_name=app.name, pods=result["pods"], observed_at=datetime.now(UTC))
 
 
 @deployments_router.get("/{deployment_id}", response_model=DeploymentResponse)

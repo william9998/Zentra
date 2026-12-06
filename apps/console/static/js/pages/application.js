@@ -1,0 +1,127 @@
+// Application 詳細頁：/console/applications/{name}（specs/application.md）。
+// 名稱從網址讀（沒有前端路由器）。
+
+import { ApiError, clientError, getApplication } from '../api.js';
+import { onLeave } from '../components/app-common.js';
+import { mount as mountDeploy } from '../components/app-deploy-card.js';
+import { mount as mountRuntime } from '../components/app-runtime-card.js';
+import { mount as mountSecrets } from '../components/app-secrets-card.js';
+import { mount as mountSettings } from '../components/app-settings-card.js';
+import { createErrorBox, el } from '../dom.js';
+import { mount as mountShell } from '../shell.js';
+
+const PAGE = `
+  <div class="page">
+    <div class="page-header">
+      <div class="page-title-group">
+        <h1 data-name></h1>
+        <p class="page-subtitle" data-desc></p>
+      </div>
+    </div>
+    <div data-error hidden></div>
+    <section class="card" data-overview hidden>
+      <div class="meta-grid">
+        <div class="meta-item"><span class="meta-label">網址</span><span class="meta-value" data-endpoint></span></div>
+        <div class="meta-item"><span class="meta-label">線上版本</span><span class="meta-value mono" data-live></span></div>
+        <div class="meta-item"><span class="meta-label">類型</span><span class="meta-value" data-type></span></div>
+      </div>
+    </section>
+    <div data-deploy></div>
+    <div data-runtime></div>
+    <div data-secrets></div>
+    <div data-settings></div>
+  </div>
+`;
+
+function nameFromPath() {
+  const match = location.pathname.match(/^\/console\/applications\/([^/]+)\/?$/);
+  return match ? decodeURIComponent(match[1]) : '';
+}
+
+async function main() {
+  const appRoot = document.getElementById('app');
+  const name = nameFromPath();
+  const shell = mountShell(document.body, {
+    breadcrumb: [{ text: 'Applications', href: '/console/applications' }, { text: name || '—' }],
+  });
+  appRoot.innerHTML = PAGE;
+  const q = (selector) => appRoot.querySelector(selector);
+  q('[data-name]').textContent = name;
+  const parts = [];
+  onLeave(() => {
+    for (const part of parts) part.destroy();
+    shell.destroy();
+  });
+
+  const fail = (error) => {
+    q('[data-error]').replaceChildren(createErrorBox(error));
+    q('[data-error]').hidden = false;
+  };
+  if (!name) {
+    fail(clientError('NOT_FOUND', '網址裡沒有 Application 名稱'));
+    return;
+  }
+
+  const renderOverview = (app) => {
+    q('[data-desc]').textContent = app.deleting ? '刪除中…' : (app.description || '');
+    const endpoint = q('[data-endpoint]');
+    endpoint.replaceChildren();
+    if (app.endpoint) {
+      const link = el('a', 'mono text-break', app.endpoint);
+      link.href = app.endpoint;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      endpoint.appendChild(link);
+    } else {
+      endpoint.textContent = app.spec.expose === 'none' ? '沒有對外網址（expose = none）' : '上線後才有';
+    }
+    q('[data-live]').textContent = app.liveRevision ? 'v' + app.liveRevision.number : '還沒上線';
+    q('[data-type]').textContent = app.type;
+    q('[data-overview]').hidden = false;
+  };
+
+  let app;
+  try {
+    app = await getApplication(name);
+  } catch (error) {
+    if (!(error instanceof ApiError)) throw error;
+    fail(error);
+    return;
+  }
+  renderOverview(app);
+
+  let deploy;
+  let runtime;
+  let secrets;
+  let settings;
+  const refresh = async () => {
+    try {
+      app = await getApplication(name);
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      return;
+    }
+    renderOverview(app);
+    deploy.update({ liveRevision: app.liveRevision ? app.liveRevision.number : null });
+    settings.update({ app });
+    // 上線成功後 spec 會換成那一版的，「用在」跟著變。
+    secrets.refresh();
+    runtime.refresh();
+  };
+
+  deploy = mountDeploy(q('[data-deploy]'), {
+    appName: name,
+    liveRevision: app.liveRevision ? app.liveRevision.number : null,
+    onSettled: refresh,
+  });
+  runtime = mountRuntime(q('[data-runtime]'), { appName: name });
+  secrets = mountSecrets(q('[data-secrets]'), { appName: name });
+  settings = mountSettings(q('[data-settings]'), {
+    appName: name,
+    app,
+    onSaved: (next) => { app = next; secrets.refresh(); },
+  });
+  parts.push(deploy, runtime, secrets, settings);
+}
+
+main();

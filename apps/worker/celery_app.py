@@ -32,6 +32,7 @@ celery_app.conf.update(
         "zentra.app.deploy": {"queue": "q.build"},
         "zentra.app.teardown": {"queue": "q.build"},
         "zentra.app.sweep": {"queue": "q.build"},
+        "zentra.app.inspect": {"queue": "q.build"},
     },
     timezone="UTC",
     enable_utc=True,

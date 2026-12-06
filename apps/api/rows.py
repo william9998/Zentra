@@ -374,9 +374,20 @@ class RegistryCredential(RowMixin):
     updated_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class ApplicationSecret(RowMixin):
+    TABLE: ClassVar[str] = "application_secrets"
+    COLUMNS: ClassVar[tuple[str, ...]] = ("application_id", "name", "ciphertext", "created_at", "updated_at")
+    application_id: uuid.UUID
+    name: str
+    ciphertext: str
+    created_at: datetime
+    updated_at: datetime
+
+
 ALL_ROWS: tuple[type[RowMixin], ...] = (
     Agent, AgentVersion, Run, RunEvent, LlmCall, AgentLlmCredential,
     AgentContainer, AgentApiKey, AgentSettings, AgentSecret,
     AgentEgressRule, AgentEmailSender, EgressCall,
-    Application, ApplicationRevision, ApplicationDeployment, RegistryCredential,
+    Application, ApplicationRevision, ApplicationDeployment, RegistryCredential, ApplicationSecret,
 )

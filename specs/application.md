@@ -3,9 +3,10 @@
 Agent（`specs/agent.md`）是「平台收請求、容器來拿工作」。Application 相反：**容器自己聽一個 port**，平台把它部署到 k3s、給一個對外網址。
 不需要 Zentra SDK，任何語言、任何框架都可以。只跑在 k3s（`deploy/k3s/README.md`），Docker 模式沒有 Application。
 
-範例：`examples/hello-api/`（FastAPI）。
+範例：`examples/hello-api/`（FastAPI）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow + 任何 CI 都能用的 `zentra-deploy.sh`）。
+Console：`/console/applications`（清單、建立、私有 registry）· `/console/applications/{name}`（部署、紀錄與失敗原因、版本與回滾、執行狀況、log、機密、設定、刪除）。
 
-程式：REST `apps/api/routers/applications.py` · 邏輯 `apps/api/services/applications.py` · 部署任務 `apps/worker/tasks/applications.py` · k3s 資源 `apps/sandbox/drivers/k3s_apps.py`。
+程式：REST `apps/api/routers/applications.py` · 邏輯 `apps/api/services/applications.py` · 加密 `apps/api/services/apps_vault.py` · 部署任務 `apps/worker/tasks/applications.py` · k3s 資源 `apps/sandbox/drivers/k3s_apps.py`。
 
 ## image 要符合什麼
 
@@ -38,6 +39,7 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 { "port": 8080, "health_path": "/healthz", "replicas": 1,
   "resources": { "cpu": "500m", "memory": "512Mi" },
   "env": { "APP_VERSION": "1" },
+  "secrets": { "DATABASE_URL": "db-url" },
   "expose": "public",
   "egress": [{ "cidr": "203.0.113.0/24", "ports": [443] }] }
 ```
@@ -49,7 +51,8 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 | `replicas` | 1 | 1 到 `APPS_MAX_REPLICAS`（3） |
 | `resources.cpu` | `500m` | 上限，10m–2；超過被放慢 |
 | `resources.memory` | `512Mi` | 上限也是保留量，32Mi–2Gi；超過容器被殺掉重啟 |
-| `env` | `{}` | 明文、會進容器；≤ 100 個，名稱 `^[A-Za-z_][A-Za-z0-9_]*$`，值 ≤ 4096 字。**不要放機密**（機密參照是下一步） |
+| `env` | `{}` | 明文、會進容器，也會出現在 API 回應；≤ 100 個，名稱 `^[A-Za-z_][A-Za-z0-9_]*$`，值 ≤ 4096 字。**機密放 `secrets`** |
+| `secrets` | `{}` | 環境變數名 → 機密名稱（見〈機密〉）；≤ 50 個；同一個名字不能同時在 `env` 和 `secrets` |
 | `expose` | `public` | `public` = 對外網址；`none` = 不開網址 |
 | `egress` | `[]` | 允許連出的 IPv4 網段，≤ 20 條；`ports` 空 = 所有 port。有任何一條就同時開 DNS |
 
@@ -65,7 +68,7 @@ image 放在哪個 registry 都可以：Docker Hub、GHCR、ECR、Harbor、內�
 - image 名稱：沒寫主機 = Docker Hub（`nginx:1.27` = `docker.io/library/nginx:1.27`）。**一定要有 tag 或 digest**，不幫你補 `latest`。主機不能是平台服務名（`postgres`、`redis`…）。
 - 登入：照 registry 回的 `WWW-Authenticate`，Bearer（向 realm 換短期 token）或 Basic；外部 registry 只走 https。manifest 與 config 的內容雜湊自己算，不只信 registry 的 header。
 - 密碼只寫不讀，回應只有 `password_last_four`。`PUT` 換帳密（輪替）下一次部署起生效，k3s 的 pull secret 跟著更新；已經在跑的容器不受影響。刪掉憑證不會刪 k3s 裡已建的 pull secret（下一次部署起不再引用）。
-- 加密鑰匙是 `ZENTRA_REGISTRY_SECRET_KEY`（app 與 worker 同一把），**不是** `ZENTRA_SECRET_KEY`：worker 要拿明文建 pull secret，但不該解得開 Agent 的 LLM 金鑰。沒設 → 存憑證 `422`；換過鑰匙 → 舊憑證解不開，要重存。
+- 加密鑰匙是 `ZENTRA_APPS_SECRET_KEY`（app 與 worker 同一把；Application 的機密也用它），**不是** `ZENTRA_SECRET_KEY`：worker 要拿明文建 pull secret，但不該解得開 Agent 的 LLM 金鑰。沒設 → 存憑證 `422`；換過鑰匙 → 舊憑證解不開，要重存。
 - 公開 image、內部 registry 不需要存憑證。
 
 | Method | Path | 回應 | 說明 |
@@ -74,6 +77,46 @@ image 放在哪個 registry 都可以：Docker Hub、GHCR、ECR、Harbor、內�
 | `GET` | `/v1/registries` | `200` | `{items: [{registry_id, host, username, password_last_four, created_at, updated_at}]}` |
 | `PUT` | `/v1/registries/{id}` | `200` | `{username, password}`，不能改主機 |
 | `DELETE` | `/v1/registries/{id}` | `204` | |
+
+## 機密
+
+密碼、連線字串、API key 不放 `env`（會出現在 API 回應與 revision 裡），而是：
+
+1. 存值：`PUT /v1/applications/{app}/secrets/{name} {"value": "…"}`。名稱：英數與 `. _ -`，最長 64；值 ≤ 16384 字；一個 Application ≤ 50 個。
+2. spec 引用：`"secrets": {"DATABASE_URL": "db-url"}` → 容器裡的環境變數 `DATABASE_URL` = 機密 `db-url` 的值。
+
+- 值只寫不讀：沒有任何端點回傳值。`GET …/secrets` 只有名稱和 `used_by`（現在的 spec 裡哪些環境變數引用它）。
+- revision 只記名稱、不記值：**換值不產生新 revision，下一次部署起生效**，正在跑的容器不受影響。要立刻生效就重新部署同一個 image（同一個 revision、新的一次部署）。
+- 部署時引用的機密不存在 → 當下 `422`（`details.missing`）。被現在的 spec 引用的機密不能刪（`409`，`details.used_by`）；Application 刪掉時一起刪。
+- 加密鑰匙和 registry 憑證同一把 `ZENTRA_APPS_SECRET_KEY`（見〈設定〉）。沒設 → 存機密 `422`；worker 解不開 → 部署 `FAILED`，stage `CONFIG`，不碰線上版本。
+- 在 k3s 上：每次部署建一份自己的 Secret `app-<name>-env-<部署 id>`，建了就不改（immutable），Deployment 只引用名稱。
+  新版失敗退回舊版時，舊版拿回的是**它當時的值**；上線結束後只留線上那次部署的一份。實測（2026-12-06）：換值 → 重新部署同 image 拿到新值、revision 不變；
+  換值後部署一個會當掉的版本 → `FAILED`，線上仍是舊值；k3s 上只剩一份 Secret；刪 Application 後 Secret 也清掉。
+
+| Method | Path | 回應 | 說明 |
+|---|---|---|---|
+| `GET` | `/v1/applications/{app}/secrets` | `200` | `{items: [{name, used_by, created_at, updated_at}]}` |
+| `PUT` | `/v1/applications/{app}/secrets/{name}` | `200` | `{value}`；建立或換值 |
+| `DELETE` | `/v1/applications/{app}/secrets/{name}` | `204` | 被 spec 引用 `409`，不存在 `404` |
+
+## 回滾
+
+`POST /v1/applications/{app}/rollback {"revision": N}` → `202` + 一筆新的部署，和一般部署走同一套流程（新的先起來、通過健康檢查才換；失敗留在原本的版本）。
+
+- 不帶 `revision`（或不帶 body）= 目前線上版本之前、最近一次上線成功的版本；沒有 → `422`。版本不存在 → `404`。
+- 不重問 registry：revision 本來就用 digest 記著 image。成功後那個版本的 spec 成為 Application 的 spec（和一般部署一樣）。
+- 機密用**現在的值**（換過值的話，不會回到當時的值）。
+- 部署紀錄裡 `requested_image` 是 `null`（不是呼叫端送 image 來的）。可帶 `Idempotency-Key`，規則同部署。
+
+## 狀態與 log
+
+api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（最多 15 秒）；worker 沒回應或 k3s 沒設定 → `503 SANDBOX_ERROR`。
+
+- `GET /v1/applications/{app}/status`：k3s 上**現在實際**在跑什麼（`GET /v1/applications/{app}` 是 DB 裡的期望狀態）。
+  `{application_name, live_revision, replicas, ready_replicas, updated_replicas, pods: [{pod, revision, deployment_id, phase, ready, restarts, waiting, last_exit, started_at}], events, observed_at}`。
+  `events` 是最近 20 筆警告（拉不到 image、健康檢查沒過、被 OOM 殺掉、一直重啟…），已經被收掉的 Pod（例 剛才失敗那版）的也在。
+- `GET /v1/applications/{app}/logs?tail=200&since_seconds=&previous=false&pod=`：每個 Pod 最後 `tail`（≤ 2000）行，每行帶時間戳；
+  每個 Pod 最多 256 KiB（超過 `truncated: true`），最多 10 個 Pod。`previous=true` 看上一次（已經掛掉的）容器，查當機原因用；讀不到時該 Pod 的 `error` 有原因。`pod` 不屬於這個 Application → `404`。
 
 ## 網路（和 Agent 是兩套規則）
 
@@ -103,9 +146,10 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 
 - **新的先起來、通過健康檢查才收舊的**，新版壞掉時舊版一直在服務。實測（2026-12-06）：換版期間每 0.2 秒打一次，0 失敗；新版一啟動就掛時舊版 48/48 成功。
 - 判失敗：拉不到 image、容器設定錯、啟動時重啟 3 次、netguard 確認不了隔離、`APPS_ROLLOUT_TIMEOUT_SECONDS`（300）內沒就緒。
-  `error.code = DEPLOYMENT_FAILED`，`details.stage` ∈ `CONFIG`（k3s 沒設定、registry 憑證解不開）/ `IMAGE`（平台不符）/ `APPLY`（k3s 拒絕資源）/ `ROLLOUT`，`details.pods` 附每個 Pod 的狀態、上次結束原因（例 `OOMKilled`）與最後 20 行 log。
+  `error.code = DEPLOYMENT_FAILED`，`details.stage` ∈ `CONFIG`（k3s 沒設定、registry 憑證或機密解不開、機密被刪了）/ `IMAGE`（平台不符）/ `APPLY`（k3s 拒絕資源）/ `ROLLOUT`，`details.pods` 附每個 Pod 的狀態、上次結束原因（例 `OOMKilled`）與最後 20 行 log。
 - 同一個 Application 同時只有一筆 `IN_PROGRESS`。排隊時又有更新的進來，舊的變 `SUPERSEDED`（CI 連推三次只部署第一筆和最後一筆）。
 - 部署帶的 `spec` 只用在那一次，**成功上線後**才成為 Application 的 spec；失敗的設定不留下來。
+- `SUCCEEDED` 之後最多約 5 秒，偶爾還會打到舊版（舊版收尾等入口更新的那 5 秒）。
 - worker 中途掛掉：那筆在「上線上限 + 5 分鐘」後被收成 `FAILED`，後面的才能跑。
 - 狀態：`PENDING` · `IN_PROGRESS` · `SUCCEEDED` · `FAILED` · `SUPERSEDED`（`apps/api/enums.py::DeploymentStatus`）。
 
@@ -123,6 +167,10 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 | `POST` | `/v1/applications/{app}/deployments` | `202` | `{image_ref, spec?}`，`image_ref` 是 tag 或 digest；可帶 `Idempotency-Key`（≤ 128 字）。registry 問不到 `422`，刪除中 `409` |
 | `GET` | `/v1/applications/{app}/deployments` | `200` | 分頁，新的在前 |
 | `GET` | `/v1/applications/{app}/revisions` | `200` | 分頁，新的在前 |
+| `POST` | `/v1/applications/{app}/rollback` | `202` | `{revision?}`，見〈回滾〉 |
+| `GET` | `/v1/applications/{app}/status` | `200` | k3s 上的實況，見〈狀態與 log〉 |
+| `GET` | `/v1/applications/{app}/logs` | `200` | 見〈狀態與 log〉 |
+| `GET`·`PUT`·`DELETE` | `/v1/applications/{app}/secrets[/{name}]` | | 見〈機密〉 |
 | `GET` | `/v1/deployments/{id}` | `200` | CI 輪詢用 |
 
 `Idempotency-Key`：同 key 同內容回同一筆（不重做、也不再問 registry），同 key 不同內容 `409 VERSION_CONFLICT`（`details.deployment_id`）。「同內容」比的是呼叫端送的字串：同一個 tag 重送算同內容，即使 tag 已經指到別的 digest。
@@ -139,7 +187,7 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 
 | 變數 | 預設 | 用途 |
 |---|---|---|
-| `ZENTRA_REGISTRY_SECRET_KEY` | 空 | 私有 registry 憑證的加密鑰匙（Fernet），app 與 worker 同一把。只用公開 image / 內部 registry 不必設 |
+| `ZENTRA_APPS_SECRET_KEY` | 空 | 私有 registry 憑證與 Application 機密的加密鑰匙（Fernet），app 與 worker 同一把。不用私有 image、不用機密就不必設。舊名 `ZENTRA_REGISTRY_SECRET_KEY` 照樣認得 |
 | `ZENTRA_KUBECONFIG_FILE` | 空 | compose 主機上 worker 的 kubeconfig（`deploy/k3s/kubeconfig.worker`）。沒給 → 部署 `FAILED`，stage `CONFIG` |
 | `APPS_NAMESPACE` | `zentra-apps` | |
 | `APPS_DOMAIN` | `apps.localhost` | 網址的網域；正式環境把 `*.<domain>` 的 DNS 指到入口 |
@@ -149,6 +197,12 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 | `APPS_ROLLOUT_TIMEOUT_SECONDS` | 300 | 含拉 image |
 | `APPS_EGRESS_DENY_CIDRS` | 見上 | 逗號分隔 |
 
+## CI
+
+`examples/github-actions/zentra-deploy.sh <name> <image> [idempotency-key]`：送出部署、每 5 秒查一次，`SUCCEEDED` / `SUPERSEDED` exit 0，`FAILED` exit 1 並印出 stage、訊息與每個 Pod 的最後幾行 log；平台拒絕（image 找不到、token 錯）也 exit 1 並印出平台的錯誤。
+範例 workflow 建 `linux/amd64` + `linux/arm64`、推 GHCR、用 **digest** 部署、commit SHA 當 `Idempotency-Key`。
+實測（2026-12-07，對本機平台）：成功、同 key 重跑拿回同一筆、image 不存在、token 錯、新版當掉五種情況的輸出與 exit code 都對。GitHub 上實際跑過的還沒有（runner 連不到本機平台）。
+
 ## 還沒有（roadmap P0 剩下的）
 
-機密參照注入 · log / 狀態查詢 API · 手動回滾 API · Console 頁面 · GitHub Actions 範例 · MCP 協定驗證（`type = mcp` 時打 `initialize` / `tools/list`）。
+MCP 協定驗證（`type = mcp` 時打 `initialize` / `tools/list`）。

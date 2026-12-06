@@ -715,6 +715,11 @@ APPLICATION_NAME_PATTERN = r"^[a-z]([a-z0-9-]{0,28}[a-z0-9])?$"
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _CPU = re.compile(r"^(?:([1-9][0-9]{0,4})m|([1-9][0-9]?)(?:\.([0-9]{1,3}))?|0\.([0-9]{1,3}))$")
 _MEMORY = re.compile(r"^([1-9][0-9]{0,5})(Mi|Gi)$")
+#: Application 機密的名稱（`PUT /v1/applications/{app}/secrets/{name}`）。
+APPLICATION_SECRET_NAME_PATTERN = r"^[A-Za-z0-9]([A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$"
+_SECRET_NAME = re.compile(APPLICATION_SECRET_NAME_PATTERN)
+APPLICATION_MAX_SECRETS = 50
+APPLICATION_SECRET_MAX_BYTES = 16384
 #: 一個容器最多能要多少。和 agent 容器同一個量級（specs/agent.md 〈容器限制〉）。
 APPLICATION_MAX_CPU_MILLIS = 2000
 APPLICATION_MAX_MEMORY_MIB = 2048
@@ -798,8 +803,11 @@ class ApplicationSpec(StrictRequest):
     health_path: str | None = Field(default=None, max_length=256, pattern=r"^/[\x21-\x7e]*$")
     replicas: int = Field(default=1, ge=1, le=10)
     resources: ApplicationResources = Field(default_factory=ApplicationResources)
-    #: 明文環境變數，會進容器。機密不要放這裡（機密參照是下一步）。
+    #: 明文環境變數，會進容器，也會出現在 API 回應裡。機密放 `secrets`。
     env: dict[str, str] = Field(default_factory=dict)
+    #: 機密：環境變數名 → 這個 Application 的機密名稱，例 `{"DATABASE_URL": "db-url"}`。
+    #: 只存名稱；值另外存（`PUT …/secrets/{name}`），部署時才注入，不出現在 spec 與 revision。
+    secrets: dict[str, str] = Field(default_factory=dict)
     #: `public` = 平台給一個對外網址；`none` = 不開網址（只有叢集內部用得到，現在等於沒人連得到）。
     expose: Literal["public", "none"] = "public"
     #: 允許連出去的網段。空 = 什麼都連不到（含 DNS）。
@@ -816,6 +824,25 @@ class ApplicationSpec(StrictRequest):
             if len(item) > 4096:
                 raise ValueError(f"environment variable {name!r} is longer than 4096 characters")
         return value
+
+    @field_validator("secrets")
+    @classmethod
+    def _secrets(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > APPLICATION_MAX_SECRETS:
+            raise ValueError(f"at most {APPLICATION_MAX_SECRETS} secrets")
+        for name, secret in value.items():
+            if not _ENV_NAME.match(name):
+                raise ValueError(f"environment variable name {name!r} is invalid")
+            if not _SECRET_NAME.match(secret):
+                raise ValueError(f"secret name {secret!r} is invalid (letters, digits, . _ -, at most 64)")
+        return value
+
+    @model_validator(mode="after")
+    def _no_overlap(self) -> "ApplicationSpec":
+        both = sorted(set(self.env) & set(self.secrets))
+        if both:
+            raise ValueError(f"{', '.join(both)} is in both env and secrets; keep it in one")
+        return self
 
 
 class CreateApplicationRequest(StrictRequest):
@@ -939,3 +966,87 @@ class RegistryCredentialResponse(BaseModel):
 
 class RegistryCredentialListResponse(BaseModel):
     items: list[RegistryCredentialResponse]
+
+
+# ---- Application：機密、回滾、狀態、log（specs/application.md）----
+
+
+class ApplicationSecretRequest(StrictRequest):
+    value: str = Field(min_length=1, max_length=APPLICATION_SECRET_MAX_BYTES)
+
+
+class ApplicationSecretResponse(BaseModel):
+    """值只寫不讀，這裡沒有值。"""
+
+    name: str
+    #: Application 現在的 spec 裡引用它的環境變數。
+    used_by: list[str]
+    created_at: datetime
+    updated_at: datetime
+
+
+class ApplicationSecretListResponse(BaseModel):
+    items: list[ApplicationSecretResponse]
+
+
+class RollbackRequest(StrictRequest):
+    #: 要回到的版本號。省略 = 目前線上版本之前、最近一次上線成功的版本。
+    revision: int | None = Field(default=None, ge=1)
+
+
+class ApplicationPodStatus(BaseModel):
+    pod: str
+    #: 這個 Pod 跑的是哪個版本、哪次部署帶上來的。
+    revision: int | None
+    deployment_id: str | None
+    #: Pending / Running / Succeeded / Failed / Unknown
+    phase: str | None
+    ready: bool
+    restarts: int
+    #: 容器在等什麼，例 CrashLoopBackOff、ImagePullBackOff。
+    waiting: str | None
+    #: 上一次結束：{code, reason}，例 reason = OOMKilled。
+    last_exit: dict[str, Any] | None
+    started_at: datetime | None
+
+
+class ApplicationEvent(BaseModel):
+    type: str
+    reason: str | None
+    message: str | None
+    object: str | None
+    count: int
+    last_seen: datetime | None
+
+
+class ApplicationStatusResponse(BaseModel):
+    """k3s 上現在的實際狀況（不是 DB 裡的期望狀態）。"""
+
+    application_name: str
+    live_revision: int | None
+    #: 要幾個、就緒幾個、已經是最新版的幾個。k3s 上沒有這個 Application 時都是 0。
+    replicas: int
+    ready_replicas: int
+    updated_replicas: int
+    pods: list[ApplicationPodStatus]
+    #: 最近的警告（最多 20 筆），例 拉不到 image、健康檢查沒過、被 OOM 殺掉。
+    events: list[ApplicationEvent]
+    observed_at: datetime
+
+
+class ApplicationPodLog(BaseModel):
+    pod: str
+    revision: int | None
+    #: true = 上一次（已經結束的）容器的 log。
+    previous: bool
+    text: str
+    #: 超過上限被截掉前面的部分。
+    truncated: bool
+    #: 讀不到時的原因，例 容器還沒啟動、要 previous 但沒有上一次。
+    error: str | None
+
+
+class ApplicationLogsResponse(BaseModel):
+    application_name: str
+    pods: list[ApplicationPodLog]
+    observed_at: datetime

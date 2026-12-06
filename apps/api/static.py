@@ -94,6 +94,16 @@ async def console_agent(agent_id: str) -> FileResponse:
     return await _page("agent.html")
 
 
+@router.get("/console/applications")
+async def console_applications() -> FileResponse:
+    return await _page("applications.html")
+
+
+@router.get("/console/applications/{app_name}")
+async def console_application(app_name: str) -> FileResponse:
+    return await _page("application.html")
+
+
 @router.get("/console/mcp")
 async def console_mcp() -> FileResponse:
     return await _page("mcp.html")

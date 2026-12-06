@@ -3,51 +3,21 @@
 一個 registry 主機一組。部署時依 image 的主機自動套用：app 用它把 tag 換成 digest，
 worker 用它建 k3s 的 pull secret。密碼只寫不讀：沒有任何端點回傳它，只有尾四碼。
 
-加密用 `ZENTRA_REGISTRY_SECRET_KEY`，不是 `ZENTRA_SECRET_KEY`（理由見 config.py）。
-這個模組不 import asyncpg 以外的 driver，worker 也用它的 `decrypt` 與 `credential_for`。
+加密見 `apps_vault`（`ZENTRA_APPS_SECRET_KEY`，不是 `ZENTRA_SECRET_KEY`）。
 """
 
 from __future__ import annotations
 
 import uuid
-from functools import lru_cache
-
-from cryptography.fernet import Fernet, InvalidToken
-
-from apps.api.config import get_settings
 from apps.api.enums import ErrorCode
 from apps.api.errors import ZentraError, not_found
 from apps.api.ids import uuid7
 from apps.api.rows import RegistryCredential
-from apps.api.services import oci
-
-_HOWTO = ('set ZENTRA_REGISTRY_SECRET_KEY on the app and worker services; generate one with: '
-          'python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"')
-
-
-class RegistryKeyMissing(Exception):
-    pass
-
-
-@lru_cache
-def _cipher() -> Fernet:
-    key = get_settings().registry_secret_key
-    if not key:
-        raise RegistryKeyMissing(_HOWTO)
-    return Fernet(key.encode())
+from apps.api.services import apps_vault, oci
 
 
 def encrypt(plaintext: str) -> str:
-    try:
-        return _cipher().encrypt(plaintext.encode()).decode()
-    except RegistryKeyMissing:
-        raise ZentraError(ErrorCode.VALIDATION_ERROR, "the platform cannot store registry credentials: " + _HOWTO,
-                          422, details={"field": "password"}) from None
-
-
-def decrypt(ciphertext: str) -> str:
-    """解不開 → RegistryKeyMissing（沒設）或 InvalidToken（換過鑰匙）。呼叫端決定怎麼回報。"""
-    return _cipher().decrypt(ciphertext.encode()).decode()
+    return apps_vault.encrypt(plaintext, what="registry credentials", field="password")
 
 
 def host_or_422(value: str) -> str:
@@ -116,9 +86,9 @@ async def login_for(conn, host: str) -> tuple[str, str] | None:
     if row is None:
         return None
     try:
-        return row.username, decrypt(row.ciphertext)
-    except (RegistryKeyMissing, InvalidToken):
+        return row.username, apps_vault.decrypt(row.ciphertext)
+    except (apps_vault.KeyMissing, apps_vault.InvalidToken):
         raise ZentraError(
             ErrorCode.VALIDATION_ERROR,
-            f"credentials for {host} are stored but cannot be decrypted: ZENTRA_REGISTRY_SECRET_KEY is not set "
+            f"credentials for {host} are stored but cannot be decrypted: ZENTRA_APPS_SECRET_KEY is not set "
             "or has changed since they were saved; save them again", 422, details={"field": "image_ref"}) from None

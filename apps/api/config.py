@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse, urlunparse
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -102,10 +102,12 @@ class Settings(BaseSettings):
     apps_max_replicas: int = Field(default=3, validation_alias="APPS_MAX_REPLICAS")
     #: 一次部署最多等多久新版本上線（秒），超過就算失敗、留在舊版。含拉 image。
     apps_rollout_timeout_seconds: int = Field(default=300, validation_alias="APPS_ROLLOUT_TIMEOUT_SECONDS")
-    #: 私有 registry 憑證的加密鑰匙（Fernet）。app 加密、worker 解密建 k3s 的 pull secret。
+    #: Application 用的加密鑰匙（Fernet）：私有 registry 憑證、Application 的機密。app 加密、worker 解密
+    #: （建 k3s 的 pull secret 與注入容器的 Secret）。
     #: 刻意和 ZENTRA_SECRET_KEY 分開：worker 拿得到這把，但不該解得開 Agent 的 LLM 金鑰。
-    #: 空 = 不能存 registry 憑證（公開 image 與內部 registry 不需要）。
-    registry_secret_key: str = Field(default="", validation_alias="ZENTRA_REGISTRY_SECRET_KEY")
+    #: 空 = 不能存 registry 憑證與機密。舊名 ZENTRA_REGISTRY_SECRET_KEY 照樣認得。
+    apps_secret_key: str = Field(
+        default="", validation_alias=AliasChoices("ZENTRA_APPS_SECRET_KEY", "ZENTRA_REGISTRY_SECRET_KEY"))
     #: 不管使用者的連外規則怎麼寫，都連不到的網段：主機（postgres / redis / app 都在 192.168.5.2）、
     #: k3s 的 Pod 與 Service 網段、雲端 metadata。逗號分隔。
     apps_egress_deny_cidrs: str = Field(

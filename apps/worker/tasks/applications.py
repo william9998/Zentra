@@ -8,6 +8,8 @@
 - 同一個 Application 同時只有一筆 IN_PROGRESS，那筆本身就是鎖（不用 Redis 鎖）。輪不到的任務 5 秒後重試。
 - 輪到時如果已經有更新的 PENDING，這筆直接 SUPERSEDED：CI 連推三次只部署最後一次。
 - DB 交易裡不碰 k3s（specs/db.md）：先在交易裡把狀態改成 IN_PROGRESS，交易結束才動 k3s。
+- 機密（spec.secrets）：DB 讀密文 → 交易外解開 → 建這次部署專屬的 k3s Secret → 才套用 Deployment。
+  結束後只留線上那次部署的 Secret（driver 的 `prune_env_secrets`）。
 - 同一筆部署可能被派好幾次（api 一次、每分鐘撿漏又一次）。Redis 的認領鍵 `app_deploy:{id}` 保證只有一個任務在處理它；
   其他的直接結束。worker 中途掛掉時認領鍵留著，等「上線上限 + 5 分鐘」後撿漏把它收成 FAILED。
 """
@@ -22,7 +24,7 @@ from redis import Redis
 
 from apps.api.config import get_settings
 from apps.api.enums import DeploymentStatus, ErrorCode
-from apps.api.rows import Application, ApplicationDeployment, ApplicationRevision
+from apps.api.rows import Application, ApplicationDeployment, ApplicationRevision, ApplicationSecret
 from apps.worker import db
 from apps.worker.celery_app import celery_app
 
@@ -107,10 +109,8 @@ def _pull_secret(driver, image_ref: str) -> str | None:
 
     DB 讀完才動 k3s（交易裡不做外部 I/O）。解不開憑證拋 RolloutFailed(CONFIG)。
     """
-    from cryptography.fernet import InvalidToken
-
     from apps.api.rows import RegistryCredential
-    from apps.api.services import oci, registries
+    from apps.api.services import apps_vault, oci
     from apps.sandbox.drivers.k3s_apps import RolloutFailed
 
     host = oci.parse(image_ref).host
@@ -121,12 +121,43 @@ def _pull_secret(driver, image_ref: str) -> str | None:
         return None
     row = RegistryCredential.from_row(rec)
     try:
-        password = registries.decrypt(row.ciphertext)
-    except (registries.RegistryKeyMissing, InvalidToken):
+        password = apps_vault.decrypt(row.ciphertext)
+    except (apps_vault.KeyMissing, apps_vault.InvalidToken):
         raise RolloutFailed(
-            f"credentials for {host} cannot be decrypted on the worker: set ZENTRA_REGISTRY_SECRET_KEY on the "
+            f"credentials for {host} cannot be decrypted on the worker: set ZENTRA_APPS_SECRET_KEY on the "
             "worker (the same value as on app), or save the credentials again", stage="CONFIG") from None
     return driver.ensure_pull_secret(host, oci.docker_config_json(host, row.username, password))
+
+
+def _secret_ciphertexts(conn, application_id: uuid.UUID, revision: ApplicationRevision) -> dict[str, str]:
+    """這個版本引用的機密：{機密名: 密文}。缺的就不在裡面（交給 `_secret_values` 報錯）。"""
+    names = sorted(set((revision.spec.get("secrets") or {}).values()))
+    if not names:
+        return {}
+    recs = conn.execute(
+        f"SELECT {ApplicationSecret.returning()} FROM application_secrets "
+        "WHERE application_id = %(app)s AND name = ANY(%(names)s)",
+        {"app": application_id, "names": names}).fetchall()
+    return {rec["name"]: rec["ciphertext"] for rec in recs}
+
+
+def _secret_values(revision: ApplicationRevision, ciphertexts: dict[str, str]) -> dict[str, str]:
+    """{環境變數名: 明文}。缺機密、解不開 → RolloutFailed(CONFIG)，還沒動到 k3s。"""
+    from apps.api.services import apps_vault
+    from apps.sandbox.drivers.k3s_apps import RolloutFailed
+
+    refs = revision.spec.get("secrets") or {}
+    missing = sorted({name for name in refs.values() if name not in ciphertexts})
+    if missing:
+        raise RolloutFailed(f"secrets {', '.join(missing)} do not exist (deleted after the deployment was "
+                            "requested?); create them and deploy again", stage="CONFIG",
+                            details={"missing": missing})
+    try:
+        plain = {name: apps_vault.decrypt(ciphertexts[name]) for name in set(refs.values())}
+    except (apps_vault.KeyMissing, apps_vault.InvalidToken):
+        raise RolloutFailed("the secrets cannot be decrypted on the worker: set ZENTRA_APPS_SECRET_KEY on the "
+                            "worker (the same value as on app), or save the secrets again", stage="CONFIG") from None
+    return {env: plain[name] for env, name in refs.items()}
 
 
 def _check_platform(driver, revision: ApplicationRevision) -> None:
@@ -212,6 +243,7 @@ def _deploy(task, did: uuid.UUID) -> None:
         else:  # IN_PROGRESS：worker 掛掉後重送，接著做
             previous_revision_id = row.previous_revision_id
         revision = _revision(conn, row.revision_id)
+        ciphertexts = _secret_ciphertexts(conn, app.id, revision)
         previous = _revision(conn, previous_revision_id) if previous_revision_id else None
         # 退回舊版要用「當初讓它上線的那次部署」的 id，k3s 才會認出是同一組 Pod、直接沿用。
         previous_deployment = None
@@ -233,22 +265,29 @@ def _deploy(task, did: uuid.UUID) -> None:
         _finish(did, DeploymentStatus.FAILED, error=_error(str(exc), "CONFIG"))
         return
     log.info("deploying app=%s revision=%s deployment=%s", app_name, revision.number, did)
+    keep_on_failure = {str(previous_deployment)} if previous_deployment else set()
     try:
         _check_platform(driver, revision)
+        secrets = _secret_values(revision, ciphertexts)
         target = _target(app_name, did, revision, _pull_secret(driver, revision.image_ref))
+        if secrets:
+            driver.ensure_env_secret(target, secrets)
         driver.apply(target, timeout_seconds=timeout)
         driver.wait_rollout(target, timeout_seconds=timeout)
     except RolloutFailed as exc:
         log.warning("deployment failed app=%s deployment=%s stage=%s: %s", app_name, did, exc.stage, exc)
         if exc.stage not in ("IMAGE", "CONFIG"):  # 這兩種還沒動到 k3s 的 workload，不用退
             _restore(driver, app_name, previous, previous_deployment, timeout)
+        driver.prune_env_secrets(app_name, keep_on_failure)
         _finish(did, DeploymentStatus.FAILED, error=_error(str(exc), exc.stage, exc.details))
         return
     except Exception as exc:
         log.exception("deployment crashed app=%s deployment=%s", app_name, did)
         _restore(driver, app_name, previous, previous_deployment, timeout)
+        driver.prune_env_secrets(app_name, keep_on_failure)
         _finish(did, DeploymentStatus.FAILED, error=_error(f"unexpected error: {type(exc).__name__}", "APPLY"))
         return
+    driver.prune_env_secrets(app_name, {str(did)})
     _finish(did, DeploymentStatus.SUCCEEDED, live_revision_id=revision.id)
     log.info("deployment succeeded app=%s revision=%s", app_name, revision.number)
 
@@ -291,6 +330,31 @@ def teardown(self, application_id: str) -> None:
     with db.transaction() as conn:
         conn.execute("DELETE FROM applications WHERE id = %(id)s AND deleting_at IS NOT NULL", {"id": aid})
     log.info("application deleted app=%s", app.name)
+
+
+@celery_app.task(name="zentra.app.inspect")
+def inspect(app_name: str, kind: str, params: dict) -> dict:
+    """api 要看 k3s 上的實況（api 沒有 kubeconfig）：`kind` ∈ status / logs。
+    api 同步等結果（Celery result backend），所以這裡不拋例外，錯誤放在 `error` 裡回去。"""
+    from kubernetes.client.rest import ApiException
+
+    try:
+        driver = _k3s()
+    except NotConfigured as exc:
+        return {"error": {"reason": "NOT_CONFIGURED", "message": str(exc)}}
+    try:
+        if kind == "status":
+            return {"status": driver.status(app_name)}
+        if kind == "logs":
+            pods = driver.logs(app_name, tail=int(params["tail"]), since_seconds=params.get("since_seconds"),
+                               previous=bool(params.get("previous")), pod=params.get("pod"))
+            if pods is None:
+                return {"error": {"reason": "POD_NOT_FOUND", "message": "that pod does not belong to this application"}}
+            return {"pods": pods}
+    except ApiException as exc:
+        log.warning("inspect %s of app %s failed: %s", kind, app_name, exc.status)
+        return {"error": {"reason": "K3S_ERROR", "message": f"k3s returned {exc.status}"}}
+    return {"error": {"reason": "INVALID", "message": f"unknown kind {kind!r}"}}
 
 
 @celery_app.task(name="zentra.app.sweep")

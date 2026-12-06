@@ -8,6 +8,10 @@
 | Service | 叢集內的固定位址（:80 → 容器的 port） |
 | Ingress | 對外網址 `<name>.<domain>`（`expose = public` 才有） |
 | NetworkPolicy `app-<name>-egress` | 使用者允許的連出網段（有規則才有；namespace 預設全擋） |
+| Secret `app-<name>-env-<部署 id>` | `spec.secrets` 的值（有引用才有）。每次部署一份、建了就不改（immutable） |
+
+機密每次部署凍結一份：新版失敗退回舊版時，舊版拿回的是**它當時的值**，不是剛換的新值。
+上線結束後只留線上那次部署的一份，其餘刪掉。
 
 ## 安全基線（不管使用者怎麼設都一樣）
 
@@ -38,6 +42,10 @@ MANAGED_LABEL = "zentra.io/managed"
 APP_LABEL = "zentra.io/app"
 DEPLOYMENT_LABEL = "zentra.io/deployment-id"
 REVISION_ANNOTATION = "zentra.io/revision"
+KIND_LABEL = "zentra.io/kind"
+#: 一次最多讀幾個 Pod 的 log、每個 Pod 最多回多少字。
+MAX_LOG_PODS = 10
+MAX_LOG_CHARS = 256 * 1024
 APP_CONTAINER = "app"
 NETGUARD_SECONDS = 60
 #: 連續重啟這麼多次就不等了，直接判失敗（多半是程式一啟動就掛）。
@@ -78,6 +86,14 @@ class AppTarget:
 
 def resource_name(app_name: str) -> str:
     return f"app-{app_name}"
+
+
+def env_secret_name(app_name: str, deployment_id: str) -> str:
+    return f"{resource_name(app_name)}-env-{deployment_id}"
+
+
+def _iso(value) -> str | None:
+    return value.isoformat() if value is not None else None
 
 
 def _host_port(address: str) -> tuple[str, int]:
@@ -138,7 +154,10 @@ class K3sAppsDriver:
             "image": target.image_ref,
             "imagePullPolicy": "IfNotPresent",
             "ports": [{"name": "http", "containerPort": spec["port"], "protocol": "TCP"}],
-            "env": [{"name": k, "value": v} for k, v in sorted(spec.get("env", {}).items())],
+            "env": [{"name": k, "value": v} for k, v in sorted(spec.get("env", {}).items())] + [
+                {"name": k, "valueFrom": {"secretKeyRef": {
+                    "name": env_secret_name(target.name, target.deployment_id), "key": k}}}
+                for k in sorted(spec.get("secrets") or {})],
             "resources": {
                 "limits": {"cpu": limits["cpu"], "memory": limits["memory"]},
                 # 記憶體要多少就先保留多少，避免節點超賣後隨機被殺。
@@ -308,6 +327,33 @@ class K3sAppsDriver:
                                 stage="APPLY") from exc
         return name
 
+    def ensure_env_secret(self, target: AppTarget, values: dict[str, str]) -> None:
+        """這次部署的機密快照（key = 環境變數名）。已經有了（worker 重送）就沿用，不改：它是 immutable。"""
+        body = {
+            "apiVersion": "v1", "kind": "Secret", "type": "Opaque", "immutable": True,
+            "metadata": {"name": env_secret_name(target.name, target.deployment_id), "namespace": self.namespace,
+                         "labels": {**self._labels(target), KIND_LABEL: "env",
+                                    DEPLOYMENT_LABEL: target.deployment_id}},
+            "stringData": values,
+        }
+        try:
+            self.core.create_namespaced_secret(self.namespace, body)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise RolloutFailed(f"could not store the secrets in k3s: {exc.status} {_reason(exc)}",
+                                    stage="APPLY") from exc
+
+    def prune_env_secrets(self, app_name: str, keep: set[str]) -> None:
+        """刪掉這個 Application 用不到的機密快照（`keep` = 要留的部署 id）。失敗只記 log，下次再刪。"""
+        try:
+            items = self.core.list_namespaced_secret(
+                self.namespace, label_selector=f"{APP_LABEL}={app_name},{KIND_LABEL}=env").items
+            for item in items:
+                if (item.metadata.labels or {}).get(DEPLOYMENT_LABEL) not in keep:
+                    self._delete(self.core.delete_namespaced_secret, item.metadata.name)
+        except ApiException:
+            log.exception("could not prune old secrets of app %s", app_name)
+
     # ── 套用 ───────────────────────────────────────────────────────────
 
     def apply(self, target: AppTarget, *, timeout_seconds: int) -> None:
@@ -433,6 +479,91 @@ class K3sAppsDriver:
                 return text[-2000:]
         return ""
 
+    # ── 查看（狀態、log）──────────────────────────────────────────────
+
+    def status(self, app_name: str) -> dict[str, Any]:
+        """k3s 上現在的樣子：副本數、每個 Pod、最近的警告。沒部署過就是空的。"""
+        name = resource_name(app_name)
+        try:
+            deployment = self.apps.read_namespaced_deployment(name, self.namespace)
+            dstatus = deployment.status
+            counts = {"replicas": int(deployment.spec.replicas or 0),
+                      "ready_replicas": int(dstatus.ready_replicas or 0),
+                      "updated_replicas": int(dstatus.updated_replicas or 0)}
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            counts = {"replicas": 0, "ready_replicas": 0, "updated_replicas": 0}
+        pods = self.core.list_namespaced_pod(self.namespace, label_selector=f"{APP_LABEL}={app_name}").items
+        replica_sets = self.apps.list_namespaced_replica_set(
+            self.namespace, label_selector=f"{APP_LABEL}={app_name}").items
+        # 只用 `app-<name>-` 當前綴會撞到名字較長的其他 app（`app-<name>-x-…`），所以用這個 app 的
+        # ReplicaSet 名稱（帶雜湊）當前綴：已經被收掉的 Pod（例 剛才失敗那版）的警告也找得到。
+        rs_names = {rs.metadata.name for rs in replica_sets}
+        prefixes = tuple(f"{rs}-" for rs in rs_names)
+        names = {name} | rs_names | {pod.metadata.name for pod in pods}
+        events = [e for e in self.core.list_namespaced_event(self.namespace, field_selector="type=Warning").items
+                  if e.involved_object and (e.involved_object.name in names
+                                            or (prefixes and e.involved_object.name.startswith(prefixes)))]
+        events.sort(key=lambda e: _event_time(e) or "", reverse=True)
+        return {
+            **counts,
+            "pods": [self._pod_status(pod) for pod in sorted(pods, key=lambda p: p.metadata.name)],
+            "events": [{
+                "type": e.type, "reason": e.reason, "message": (e.message or "")[:1000],
+                "object": f"{e.involved_object.kind}/{e.involved_object.name}",
+                "count": int(e.count or 1), "last_seen": _event_time(e),
+            } for e in events[:20]],
+        }
+
+    @staticmethod
+    def _pod_status(pod) -> dict[str, Any]:
+        app = next((s for s in pod.status.container_statuses or [] if s.name == APP_CONTAINER), None)
+        last = app.last_state.terminated if app is not None and app.last_state else None
+        waiting = app.state.waiting if app is not None and app.state else None
+        running = app.state.running if app is not None and app.state else None
+        revision = (pod.metadata.annotations or {}).get(REVISION_ANNOTATION)
+        return {
+            "pod": pod.metadata.name,
+            "revision": int(revision) if revision and revision.isdigit() else None,
+            "deployment_id": (pod.metadata.labels or {}).get(DEPLOYMENT_LABEL),
+            "phase": pod.status.phase,
+            "ready": bool(app and app.ready),
+            "restarts": int(app.restart_count) if app else 0,
+            "waiting": waiting.reason if waiting else None,
+            "last_exit": None if last is None else {"code": last.exit_code, "reason": last.reason},
+            "started_at": _iso(running.started_at) if running else None,
+        }
+
+    def logs(self, app_name: str, *, tail: int, since_seconds: int | None, previous: bool,
+             pod: str | None = None) -> list[dict[str, Any]] | None:
+        """每個 Pod 最後 `tail` 行（帶時間戳）。指定的 `pod` 不屬於這個 app → None。"""
+        pods = self.core.list_namespaced_pod(self.namespace, label_selector=f"{APP_LABEL}={app_name}").items
+        pods.sort(key=lambda p: p.metadata.name)
+        if pod is not None:
+            pods = [p for p in pods if p.metadata.name == pod]
+            if not pods:
+                return None
+        out = []
+        for item in pods[:MAX_LOG_PODS]:
+            revision = (item.metadata.annotations or {}).get(REVISION_ANNOTATION)
+            entry: dict[str, Any] = {"pod": item.metadata.name, "previous": previous,
+                                     "revision": int(revision) if revision and revision.isdigit() else None,
+                                     "text": "", "truncated": False, "error": None}
+            try:
+                kwargs: dict[str, Any] = {"container": APP_CONTAINER, "previous": previous,
+                                          "tail_lines": tail, "timestamps": True}
+                if since_seconds:
+                    kwargs["since_seconds"] = since_seconds
+                text = self.core.read_namespaced_pod_log(item.metadata.name, self.namespace, **kwargs) or ""
+                entry["truncated"] = len(text) > MAX_LOG_CHARS
+                entry["text"] = text[-MAX_LOG_CHARS:]
+            except ApiException as exc:
+                # 例 容器還沒啟動、previous 但沒有上一次。
+                entry["error"] = _reason(exc) or f"k3s returned {exc.status}"
+            out.append(entry)
+        return out
+
     # ── 收掉 ───────────────────────────────────────────────────────────
 
     def teardown(self, app_name: str) -> None:
@@ -446,6 +577,12 @@ class K3sAppsDriver:
             if exc.status != 404:
                 raise
         self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
+        self.prune_env_secrets(app_name, keep=set())
+
+
+def _event_time(event) -> str | None:
+    value = event.last_timestamp or event.event_time or event.first_timestamp or event.metadata.creation_timestamp
+    return _iso(value)
 
 
 def _reason(exc: ApiException) -> str:
