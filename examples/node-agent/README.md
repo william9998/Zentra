@@ -43,4 +43,4 @@ curl -s -X POST localhost:8000/v1/agents/<agent_id>/runs:invoke \
 | `await ctx.llm({messages: [...]})` | OpenAI 相容 chat/completions，經平台代打，不用金鑰 |
 | `await ctx.http({url, method})` | 經平台代打外部 HTTP，要先在 Console 加白名單 |
 
-換成別的語言時，照 `zentra-agent.js` 的結構改寫即可：三種模式（`validate`、`serve`、`run`）、幾支 HTTP 呼叫，沒有別的。
+換成別的語言時，照 `zentra-agent.js` 的結構改寫即可：三種模式（`validate`、`serve`、`run`）、幾支 HTTP 呼叫，加上 `serve` 模式的兩件事：`:8080/healthz` 健康檢查、收到 `SIGTERM` 時做完手上的 Run 再退出（`specs/runtime.md`）。

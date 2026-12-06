@@ -1,0 +1,27 @@
+# 容器唯一的對端是 app（CLAUDE.md 底線）。在 k3s 模式這是唯一的一層網路隔離：
+# VM 本身通外網，postgres / redis / registry 在 192.168.5.2 上也都連得到，全靠這裡擋。
+#
+# 1. 全部拒絕：連入、連出都不准（含 DNS —— gateway 用 IP，不需要解析名字）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: zentra-agents
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+# 2. 只准連出到 app（主機的 :8000，在 VM 裡是 192.168.5.2）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway
+  namespace: zentra-agents
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+  - to:
+    - ipBlock: { cidr: 192.168.5.2/32 }
+    ports:
+    - { protocol: TCP, port: 8000 }

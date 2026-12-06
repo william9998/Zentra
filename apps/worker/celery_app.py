@@ -26,6 +26,7 @@ celery_app.conf.update(
         "zentra.container.apply": {"queue": "q.build"},
         "zentra.version.retire": {"queue": "q.build"},
         "zentra.container.drain_other_versions": {"queue": "q.build"},
+        "zentra.container.k3s_snapshot": {"queue": "q.build"},
     },
     timezone="UTC",
     enable_utc=True,

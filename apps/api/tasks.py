@@ -23,6 +23,8 @@ FINALIZE_TASK_NAME = "zentra.run.finalize"
 # 刪 Agent 之後的平台外清理（ADR-0013）。走 q.build：它要停容器、刪 image，
 # 跟發布一樣慢，塞進 q.run 會卡住真正的 Run 派工。
 PURGE_TASK_NAME = "zentra.agent.purge"
+# k3s 模式：Console 開著容器卡時更新 Pod 清單快照。走 q.build：它要連 k3s。
+K3S_SNAPSHOT_TASK_NAME = "zentra.container.k3s_snapshot"
 
 _producer = Celery("zentra-producer", broker=_settings.redis_url, backend=_settings.redis_url)
 _producer.conf.task_routes = {
@@ -31,6 +33,7 @@ _producer.conf.task_routes = {
     CONTAINER_TASK_NAME: {"queue": BUILD_QUEUE},
     FINALIZE_TASK_NAME: {"queue": RUN_QUEUE},
     PURGE_TASK_NAME: {"queue": BUILD_QUEUE},
+    K3S_SNAPSHOT_TASK_NAME: {"queue": BUILD_QUEUE},
 }
 
 
@@ -69,6 +72,10 @@ def dispatch_container_restart(container_uuid: str) -> str:
 
 def dispatch_container_stop(container_uuid: str) -> str:
     return _dispatch_container(container_uuid, "stop")
+
+
+def dispatch_k3s_snapshot(agent_id: str) -> str:
+    return _producer.send_task(K3S_SNAPSHOT_TASK_NAME, args=[agent_id]).id
 
 
 def dispatch_finalize(run_id: str) -> str:

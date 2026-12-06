@@ -15,7 +15,6 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
-import docker
 import httpx
 from redis import Redis
 
@@ -24,10 +23,10 @@ from apps.api.enums import ErrorCode
 from apps.api.rows import AgentContainer, AgentVersion
 from apps.api.services import containertoken, work
 from apps.api.services.containers import (
-    MAX_RESTARTS_IN_WINDOW, RESTART_WINDOW_SECONDS, given_up_message,
+    MAX_RESTARTS_IN_WINDOW, RESTART_WINDOW_SECONDS, SNAPSHOT_TTL_SECONDS, given_up_message,
+    resident_snapshot_key,
 )
-from apps.sandbox.drivers.docker_driver import DockerSandboxDriver
-from apps.sandbox.manager import SandboxManager
+from apps.sandbox.manager import SandboxManager, build_manager
 from apps.worker import db
 from apps.worker.celery_app import celery_app
 
@@ -41,12 +40,22 @@ _TOKEN_TTL_SECONDS = 30 * 24 * 3600
 
 
 def _manager(redis: Redis) -> SandboxManager:
-    return SandboxManager(
-        DockerSandboxDriver(docker.from_env()), redis,
-        network=settings.sandbox_network,
-        gateway_url=settings.sandbox_gateway_url,
-        max_concurrent=settings.sandbox_max_concurrent,
-    )
+    return build_manager(redis, settings)
+
+
+def _k3s() -> bool:
+    """k3s 模式：常駐容器的健康、重啟、數量交給 k3s 與 KEDA（deploy/k3s/README.md）。"""
+    return settings.sandbox_driver == "k3s"
+
+
+def resident_name(container_uuid) -> str:
+    return f"zentra-serve-{container_uuid}"
+
+
+def _write_snapshot(redis: Redis, container_uuid, status: dict) -> None:
+    """k3s 模式下 Console 看的 Pod 清單。api 沒有 kubeconfig，只讀這份。"""
+    snapshot = {**status, "observed_at": datetime.now(UTC).isoformat()}
+    redis.set(resident_snapshot_key(container_uuid), json.dumps(snapshot), ex=SNAPSHOT_TTL_SECONDS)
 
 
 def _load_container(conn, container_uuid: uuid.UUID) -> AgentContainer | None:
@@ -66,6 +75,18 @@ def _destroy(manager: SandboxManager, container_uuid, docker_id: str | None) -> 
     實測踩過：重啟直接失敗，錯誤是 "The container name ... is already in use"。
     """
     from apps.sandbox.drivers.base import SandboxHandle
+
+    if _k3s():
+        # 一個版本一組：Deployment + Secret + KEDA。Pod 收到 SIGTERM 會先做完手上的 Run。
+        try:
+            Redis.from_url(settings.redis_url).delete(resident_snapshot_key(container_uuid))
+        except Exception:                         # noqa: BLE001 —— 快照會自己過期
+            pass
+        try:
+            manager.raw_driver.remove_resident(resident_name(container_uuid))
+        except Exception as exc:                  # noqa: BLE001
+            log.warning("removing resident %s from k3s failed: %s", container_uuid, exc)
+        return
 
     targets = [t for t in (docker_id, f"zentra-serve-{container_uuid}") if t]
     for target in targets:
@@ -113,7 +134,10 @@ def apply_container(self, container_uuid: str, action: str) -> dict:
     if action in ("stop", "restart"):
         # 只撤銷這一個容器的 token —— 照 agent 撤會把兄弟容器一起弄啞
         containertoken.revoke_container_sync(redis, row.id)
-        _destroy(manager, row.id, row.container_id)
+        # k3s 的重啟不先拆：換一把新 token → Pod 範本變了 → k3s 逐一換掉舊 Pod，
+        # 舊 Pod 收尾時把手上的 Run 做完。先拆的話那些 Run 會一起中斷。
+        if action == "stop" or not _k3s():
+            _destroy(manager, row.id, row.container_id)
         if action == "stop":
             with db.transaction() as conn:
                 conn.execute(
@@ -178,6 +202,9 @@ def start_container(
                  "error": "the agent version this container targets no longer exists"},
             )
         return "FAILED"
+
+    if _k3s():
+        return _start_resident_k3s(redis, manager, row, version)
 
     # 啟動前先清殘骸。`start` 也要做，不只 `restart`：從 FAILED 重新啟動時
     # DB 沒有 container_id，但 Docker 裡可能留著上次那個退出的容器。
@@ -251,6 +278,50 @@ def start_container(
     return "FAILED"
 
 
+def _start_resident_k3s(redis: Redis, manager: SandboxManager, row: AgentContainer,
+                        version: AgentVersion) -> str:
+    """k3s 模式的啟動：把這個版本的 Deployment + KEDA 建好就算 READY。
+
+    **READY 在這裡的意思是「這組容器存在」，不是「有 Pod 在跑」。** 數量由 KEDA 決定，
+    可能是 0（閒置縮到 0，下一筆 Run 進來 KEDA 再拉起來）。派工只把工作排進佇列，不等 Pod。
+    """
+    try:
+        token = containertoken.issue_sync(
+            redis, row.agent_id, _TOKEN_TTL_SECONDS, container_uuid=row.id)
+        manager.prepare_image(version.image_ref)
+        name = manager.apply_resident(
+            str(row.id), str(row.agent_id), str(row.agent_version_id), token, version.image_ref,
+            max_concurrent_runs=settings.sandbox_runs_per_container,
+            max_replicas=settings.k3s_max_replicas,
+            idle_seconds=max(60, settings.container_idle_timeout_seconds),
+        )
+    except Exception as exc:                  # noqa: BLE001
+        containertoken.revoke_container_sync(redis, row.id)
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE agent_containers SET status = 'FAILED', error = %(error)s WHERE id = %(id)s",
+                {"id": row.id, "error": f"{type(exc).__name__}: {exc}"[:2000]},
+            )
+        log.warning("starting resident for agent %s on k3s failed: %s", row.agent_id, exc)
+        return "FAILED"
+    now = datetime.now(UTC)
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            UPDATE agent_containers SET
+                container_id = %(name)s, started_at = COALESCE(started_at, %(now)s),
+                inflight_runs = (
+                    SELECT count(*) FROM runs
+                    WHERE container_id = %(id)s AND status IN ('SCHEDULING', 'RUNNING')
+                ),
+                error = NULL, status = 'READY', last_health_at = %(now)s
+            WHERE id = %(id)s
+            """,
+            {"id": row.id, "name": name, "now": now},
+        )
+    return "READY"
+
+
 @celery_app.task(name="zentra.container.sweep_idle", max_retries=0)
 def sweep_idle_containers() -> dict:
     """停掉閒置太久的常駐容器（ZEN-015）。
@@ -301,6 +372,9 @@ def sweep_idle_containers() -> dict:
 
 
 def _sweep_idle(redis: Redis, manager: SandboxManager) -> dict:
+    if _k3s():
+        # KEDA 在沒有工作持續 CONTAINER_IDLE_TIMEOUT_SECONDS 後縮到 0；那一列留著（READY = 組還在）。
+        return {"swept": 0, "reason": "k3s: KEDA scales idle versions to zero"}
     idle_seconds = settings.container_idle_timeout_seconds
     if idle_seconds <= 0:
         return {"swept": 0, "reason": "disabled"}
@@ -417,6 +491,8 @@ def _check_liveness(redis: Redis, manager: SandboxManager) -> dict:
     N 個名額都在跑的容器也會一直不來 —— 心跳停了分不出在忙還是死了，最後還是要問 Docker。
     而問 Docker 很便宜，直接問就能在一個排程間隔（60 秒）內發現。
     """
+    if _k3s():
+        return _check_k3s(redis, manager)
     with db.connection() as conn:
         rows = conn.execute(
             "SELECT id FROM agent_containers WHERE status = 'READY' AND container_id IS NOT NULL"
@@ -498,22 +574,7 @@ def _handle_dead(
                 {"id": row.id, "error": f"gave up: {reason}"[:2000]},
             ).fetchone()
         given_up = AgentContainer.from_row(rec)
-        # 佇列裡的每一筆都收掉：放棄之後不會再有人來取。
-        # **讀佇列本身，不查 DB** —— DB 分不出「已經推進佇列」和「還在派工途中」的 SCHEDULING，
-        # 後者由派工端自己發現版本被放棄。讀和刪在同一個 MULTI，中間不會漏掉新推進來的。
-        key = work.queue_key(row.agent_id, row.agent_version_id)
-        with redis.pipeline(transaction=True) as pipe:
-            pipe.lrange(key, 0, -1)
-            pipe.delete(key)
-            raw_items, _ = pipe.execute()
-        queued = []
-        for raw in raw_items:
-            try:
-                queued.append(uuid.UUID(json.loads(raw)["run_id"]))
-            except (ValueError, KeyError, TypeError):
-                continue
-        _fail_runs(redis, queued, "SCHEDULING", ErrorCode.AGENT_NOT_RUNNING, False,
-                   given_up_message(given_up))
+        queued = _fail_queued(redis, given_up)
         log.error("gave up on resident container %s (agent %s); failed %d queued runs",
                   row.id, row.agent_id, len(queued))
         return "FAILED"
@@ -535,6 +596,140 @@ def _handle_dead(
     log.warning("restarted resident container %s (agent %s): %s (restart %d/%d in window)",
                 row.id, row.agent_id, status, restarts + 1, MAX_RESTARTS_IN_WINDOW)
     return status
+
+
+def _fail_queued(redis: Redis, given_up: AgentContainer) -> list[uuid.UUID]:
+    """版本被放棄：佇列裡的每一筆都收掉，放棄之後不會再有人來取。
+
+    **讀佇列本身，不查 DB** —— DB 分不出「已經推進佇列」和「還在派工途中」的 SCHEDULING，
+    後者由派工端自己發現版本被放棄。讀和刪在同一個 MULTI，中間不會漏掉新推進來的。
+    """
+    key = work.queue_key(given_up.agent_id, given_up.agent_version_id)
+    with redis.pipeline(transaction=True) as pipe:
+        pipe.lrange(key, 0, -1)
+        pipe.delete(key)
+        raw_items, _ = pipe.execute()
+    queued = []
+    for raw in raw_items:
+        try:
+            queued.append(uuid.UUID(json.loads(raw)["run_id"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+    _fail_runs(redis, queued, "SCHEDULING", ErrorCode.AGENT_NOT_RUNNING, False,
+               given_up_message(given_up))
+    return queued
+
+
+# ── k3s 模式的檢查（每 60 秒）──────────────────────────────────────────
+#
+# 死掉重開、卡住換掉都由 k3s 做（`/healthz`）。平台只補 k3s 不知道的三件事：
+#   1. 死掉的 Pod 上跑到一半的 Run → 失敗（和 Docker 模式一樣不自動重跑：平台不知道它做了什麼副作用）
+#   2. 一直起不來（CrashLoopBackOff 且重啟超過上限）→ 放棄這個版本，新 Run 回 AGENT_NOT_RUNNING
+#   3. 把 Pod 清單存進 Redis，給 Console 看
+
+def _check_k3s(redis: Redis, manager: SandboxManager) -> dict:
+    driver = manager.raw_driver
+    with db.connection() as conn:
+        rows = [AgentContainer.from_row(rec) for rec in conn.execute(
+            f"SELECT {AgentContainer.returning()} FROM agent_containers "
+            "WHERE status = 'READY' AND container_id IS NOT NULL"
+        ).fetchall()]
+    handled: dict[str, str] = {}
+    for row in rows:
+        if not row.container_id.startswith("zentra-serve-"):
+            # Docker 模式留下的列（container_id 是 Docker id）。換 driver 前要先停掉所有常駐容器，
+            # 這裡不自動搬：那個 Docker 容器可能還活著，兩邊會搶同一條佇列。
+            log.warning("k3s check: container %s was started by the docker driver; stop it first", row.id)
+            continue
+        try:
+            status = driver.resident_status(row.container_id)
+        except Exception as exc:                  # noqa: BLE001 —— 問不到 k3s 就當成沒事，下一輪再看
+            log.warning("k3s check: could not read %s: %s", row.container_id, exc)
+            continue
+        if status is None:
+            # 被人從 k3s 刪掉了：照 DB 的期望狀態重建。
+            handled[str(row.id)] = "RECREATED:" + start_container(redis, manager, row.id)
+            continue
+        _write_snapshot(redis, row.id, status)
+        failed = _fail_runs_of_dead_pods(redis, row, status["pods"])
+        if failed:
+            handled[str(row.id)] = f"failed {failed} interrupted run(s)"
+        crashing = [p for p in status["pods"]
+                    if p["waiting"] == "CrashLoopBackOff" and p["restarts"] > MAX_RESTARTS_IN_WINDOW]
+        if crashing and not any(p["ready"] for p in status["pods"]):
+            pod = crashing[0]
+            last = pod["last_exit"] or {}
+            output = driver.pod_logs(pod["name"], previous=True).strip()[-1200:]
+            reason = (f"pod {pod['name']} keeps dying (restarted {pod['restarts']} times), "
+                      f"last exit code {last.get('code')} ({last.get('reason')}). Output: {output}")
+            handled[str(row.id)] = _give_up_k3s(redis, manager, row, reason)
+    return {"k3s": True, "handled": handled}
+
+
+def _fail_runs_of_dead_pods(redis: Redis, row: AgentContainer, pods: list[dict]) -> int:
+    """跑到一半的 Run，如果取走它的 Pod 之後死過，或那個 Pod 已經不在了 → 失敗。
+
+    靠 `runs.sandbox_id`（容器取工作時自報的 Pod 名）。沒自報的舊 image 只能等 Run 逾時。
+    """
+    by_name = {p["name"]: p for p in pods}
+    with db.connection() as conn:
+        running = conn.execute(
+            "SELECT id, sandbox_id, started_at FROM runs "
+            "WHERE container_id = %(cid)s AND status = 'RUNNING' AND sandbox_id IS NOT NULL",
+            {"cid": row.id},
+        ).fetchall()
+    dead: dict[str, list[uuid.UUID]] = {}
+    for rec in running:
+        pod = by_name.get(rec["sandbox_id"])
+        if pod is None:
+            dead.setdefault(f"container {rec['sandbox_id']} is gone", []).append(rec["id"])
+            continue
+        last = pod["last_exit"]
+        finished = datetime.fromisoformat(last["finished_at"]) if last and last.get("finished_at") else None
+        if finished is not None and rec["started_at"] is not None and rec["started_at"] < finished:
+            dead.setdefault(
+                f"container {pod['name']} died (exit code {last.get('code')}, {last.get('reason')})", []
+            ).append(rec["id"])
+    failed = 0
+    for reason, run_ids in dead.items():
+        failed += _fail_runs(redis, run_ids, "RUNNING", ErrorCode.SANDBOX_ERROR, True,
+                             f"the resident container died while running it: {reason}")
+    return failed
+
+
+def _give_up_k3s(redis: Redis, manager: SandboxManager, row: AgentContainer, reason: str) -> str:
+    """一直起不來的版本：收掉整組、標成放棄，排隊中的 Run 回 AGENT_NOT_RUNNING。
+    Console 手動重啟會把放棄的計數歸零並重建（`request_restart`）。"""
+    now = datetime.now(UTC)
+    with db.transaction() as conn:
+        rec = conn.execute(
+            f"""
+            UPDATE agent_containers SET
+                status = 'FAILED', container_id = NULL, inflight_runs = 0,
+                last_died_at = %(now)s, last_death_reason = %(reason)s,
+                restart_window_started_at = %(now)s, restarts_in_window = %(max)s,
+                error = %(error)s
+            WHERE id = %(id)s AND status = 'READY'
+            RETURNING {AgentContainer.returning()}
+            """,
+            {"id": row.id, "now": now, "reason": reason[:2000], "max": MAX_RESTARTS_IN_WINDOW,
+             "error": f"gave up: {reason}"[:2000]},
+        ).fetchone()
+    if rec is None:
+        return "SKIPPED"
+    given_up = AgentContainer.from_row(rec)
+    containertoken.revoke_container_sync(redis, row.id)
+    _destroy(manager, row.id, row.container_id)
+    with db.connection() as conn:
+        running = [r["id"] for r in conn.execute(
+            "SELECT id FROM runs WHERE container_id = %(cid)s AND status = 'RUNNING'", {"cid": row.id},
+        ).fetchall()]
+    _fail_runs(redis, running, "RUNNING", ErrorCode.SANDBOX_ERROR, True,
+               f"the resident container died while running it: {reason}")
+    queued = _fail_queued(redis, given_up)
+    log.error("gave up on resident %s (agent %s) on k3s: %s; failed %d queued runs",
+              row.id, row.agent_id, reason, len(queued))
+    return "FAILED"
 
 
 def _fail_runs(
@@ -788,3 +983,33 @@ def drain_other_versions(self, agent_id: str, keep_version_id: str) -> dict:
         redis.close()
     log.info("drained old-version containers of agent %s: %s", agent_id, "; ".join(notes))
     return {"agent_id": agent_id, "status": "DRAINED", "notes": notes}
+
+
+@celery_app.task(name="zentra.container.k3s_snapshot", max_retries=0)
+def refresh_k3s_snapshot(agent_id: str) -> dict:
+    """Console 開著容器卡時，api 最多每 5 秒派一次：更新這個 Agent 各組容器的 Pod 清單。
+
+    只讀 k3s、只寫快照，不做存活檢查的那些決定（失敗 Run、放棄版本）——
+    那些留給每分鐘一次的 `_check_k3s`，免得「有人在看」改變了系統行為。
+    """
+    if not _k3s():
+        return {"skipped": "not k3s"}
+    redis = Redis.from_url(settings.redis_url)
+    driver = _manager(redis).raw_driver
+    with db.connection() as conn:
+        rows = [AgentContainer.from_row(rec) for rec in conn.execute(
+            f"SELECT {AgentContainer.returning()} FROM agent_containers "
+            "WHERE agent_id = %(agent)s AND status = 'READY' AND container_id LIKE 'zentra-serve-%%'",
+            {"agent": agent_id},
+        ).fetchall()]
+    refreshed = 0
+    for row in rows:
+        try:
+            status = driver.resident_status(row.container_id)
+        except Exception as exc:                  # noqa: BLE001
+            log.warning("k3s snapshot: could not read %s: %s", row.container_id, exc)
+            continue
+        if status is not None:
+            _write_snapshot(redis, row.id, status)
+            refreshed += 1
+    return {"refreshed": refreshed}

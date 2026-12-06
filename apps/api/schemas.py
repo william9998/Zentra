@@ -432,6 +432,20 @@ class LlmCallListResponse(BaseModel):
     next_cursor: str | None = None
 
 
+class AgentContainerPod(BaseModel):
+    """k3s 模式下一組常駐容器裡的一個 Pod（ZEN-015）。"""
+
+    name: str
+    phase: str | None = None          # Pending | Running | Succeeded | Failed
+    ready: bool
+    restarts: int
+    waiting: str | None = None        # 例 ContainerCreating、CrashLoopBackOff
+    terminating: bool = False         # 收到 SIGTERM，正在做完手上的 Run
+    last_exit_code: int | None = None
+    last_exit_reason: str | None = None
+    started_at: datetime | None = None
+
+
 class AgentContainerResponse(BaseModel):
     """常駐容器的狀態（ZEN-015）。
 
@@ -449,6 +463,14 @@ class AgentContainerResponse(BaseModel):
     started_at: datetime | None = None
     last_health_at: datetime | None = None
     error: str | None = None
+    #: `docker`：一列就是一個容器。`k3s`：一列是一組，實際幾個由 KEDA 決定，見 `pods`。
+    driver: str = "docker"
+    #: 以下只有 k3s 模式、而且這組正在服務時才有。快照最多慢幾秒，看 `observed_at`。
+    max_replicas: int | None = None
+    replicas: int | None = None
+    ready_replicas: int | None = None
+    pods: list[AgentContainerPod] | None = None
+    observed_at: datetime | None = None
 
 
 class AgentContainerListResponse(BaseModel):

@@ -15,7 +15,6 @@ from datetime import UTC, datetime
 
 from dataclasses import replace
 
-import docker
 from redis import Redis
 from apps.api.config import get_settings
 from apps.api.ids import uuid7
@@ -25,8 +24,7 @@ from apps.api.rows import Run as RunRow
 from apps.api.services import agent_credentials, runtoken, work
 from apps.api.services import events as async_events
 from apps.sandbox.drivers.base import SandboxHandle, SandboxPlatformError
-from apps.sandbox.drivers.docker_driver import DockerSandboxDriver
-from apps.sandbox.manager import QuotaExceeded, SandboxManager
+from apps.sandbox.manager import QuotaExceeded, SandboxManager, build_manager
 from apps.worker.celery_app import celery_app
 from apps.worker import db as worker_db
 from apps.worker.events import RunNotFound, add_status_event, lock_run, publish_pending
@@ -36,13 +34,7 @@ log = logging.getLogger(__name__)
 settings = get_settings()
 
 def _manager(redis: Redis) -> SandboxManager:
-    return SandboxManager(
-        DockerSandboxDriver(docker.from_env()),
-        redis,
-        network=settings.sandbox_network,
-        gateway_url=settings.sandbox_gateway_url,
-        max_concurrent=settings.sandbox_max_concurrent,
-    )
+    return build_manager(redis, settings)
 
 
 def _jsonb(value):
@@ -493,7 +485,9 @@ def _ready_container(conn, agent_id, version_id) -> AgentContainer | None:
         {
             "agent_id": agent_id,
             "version_id": version_id,
-            "limit": settings.sandbox_runs_per_container,
+            # k3s 模式不在這裡擋容量：工作一律排進佇列，KEDA 看工作量加開容器。
+            "limit": (2**31 - 1) if settings.sandbox_driver == "k3s"
+                     else settings.sandbox_runs_per_container,
         },
     ).fetchone()
     return AgentContainer.from_row(rec) if rec is not None else None

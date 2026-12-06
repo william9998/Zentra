@@ -13,13 +13,13 @@
 | 平台 | 和主機相同的 OS／架構（本機通常是 `linux/amd64` 或 `linux/arm64`） |
 | 身分 | 要能以 uid/gid `65534` 執行 |
 | 檔案系統 | 根目錄唯讀，只有 `/workspace` 可寫（512 MB tmpfs，`noexec`，不能在那裡放執行檔）；不要宣告 `VOLUME`，也不要依賴 `HOME` |
-| 網路 | 沒有對外路由，只連得到 `ZENTRA_GATEWAY_URL`；不要開 port |
+| 網路 | 沒有對外路由，只連得到 `ZENTRA_GATEWAY_URL`；除了 `serve` 模式的 `:8080/healthz`，不要開 port |
 
 image 的 `ENTRYPOINT` / `CMD` 會被平台覆蓋，寫了也沒用。其他限制（記憶體、CPU、行程數、Run 時間）見 `specs/agent.md`〈容器限制〉。
 
 ## 2. 三種模式
 
-平台只給下表的 env，**多一個少一個都不會發生**；不要期待別的變數。所有呼叫都打 `ZENTRA_GATEWAY_URL`（例 `http://app:8000/internal`），`Authorization: Bearer <token>`，body 是 JSON。
+平台只給下表的 `ZENTRA_*` env，**多一個少一個都不會發生**；不要期待別的變數。除此之外只會有 image 自己的 `ENV`（`PATH`、`HOME`…）、`HOSTNAME`，k3s 模式還有關不掉的 `KUBERNETES_SERVICE_*` / `KUBERNETES_PORT*`，忽略即可（那個位址連不到）。所有呼叫都打 `ZENTRA_GATEWAY_URL`（例 `http://app:8000/internal`），`Authorization: Bearer <token>`，body 是 JSON。
 
 | 模式 | 何時 | env | 做完 |
 |---|---|---|---|
@@ -73,7 +73,23 @@ GET {GATEWAY}/agents/{ZENTRA_AGENT_ID}/work    token = ZENTRA_CONTAINER_TOKEN
 - 同時處理的 Run 不超過 `ZENTRA_MAX_CONCURRENT_RUNS`，滿了先不要取。
 - 取工作失敗（連線錯、`5xx`）→ 等 1 到 2 秒重試，**不要退出**：平台不會自動把退出的容器拉回來，要等 60 秒存活檢查。
 - 一筆 Run 出錯只回報那一筆，不要讓整個程式掛掉（同容器的其他 Run 會一起失敗）。
-- 取工作本身就是健康訊號，不需要另外的 healthcheck。
+
+**健康檢查**：監聽 `0.0.0.0:8080`，`GET /healthz` 回 `200` 或 `503`，其他路徑 `404`。k3s 模式每 10 秒打一次，連續 3 次答不出來或回 `503` 就換掉容器（Docker 模式不打，平台改看「90 秒沒來要工作」）。
+**不能只回「行程還在」**，卡住的程式常常還能回 200。回 `200` 的條件：
+
+- 最近 60 秒內去要過工作（`204`、連線失敗後的重試都算），或
+- 名額全滿、正在等 Run 做完，或
+- 正在收尾（見下）。
+
+這是 `serve` 模式唯一可以監聽的 port；網路規則只准 k3s 自己來打，其他容器、外網都連不進來。
+
+**收到 `SIGTERM` 要做完再走**（k3s 縮減或換版本時就是這樣通知）：
+
+1. 不再取新工作。正在掛的那次長輪詢**讓它回來**，不要中斷：平台已經從佇列拿出來的那筆，中斷的話會沒人接。拿到了照樣做。
+2. 手上的 Run 全部回報結果後 exit 0。
+3. 收尾期間 `/healthz` 照樣回 `200`。平台最多等 960 秒（長輪詢 25 秒 + Run 上限 900 秒 + 緩衝），超過就強制結束，那些 Run 會以 `SANDBOX_TIMEOUT` 收掉。
+
+程式通常是容器裡的 1 號行程，要自己註冊 `SIGTERM` 處理；用 shell 包一層時記得 `exec`，不然訊號送不到。
 
 工作項：
 

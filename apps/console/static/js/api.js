@@ -416,6 +416,27 @@ function viewContainer(raw) {
     startedAt: toDate(raw.started_at),
     lastHealthAt: toDate(raw.last_health_at),
     error: raw.error || null,
+    // docker：一列一個容器。k3s：一列是一組，Pod 數由 KEDA 決定（快照，最多慢幾秒）
+    driver: raw.driver || 'docker',
+    maxReplicas: raw.max_replicas ?? null,
+    replicas: raw.replicas ?? null,
+    readyReplicas: raw.ready_replicas ?? null,
+    pods: Array.isArray(raw.pods) ? raw.pods.map(viewPod) : null,
+    observedAt: toDate(raw.observed_at),
+  };
+}
+
+function viewPod(raw) {
+  return {
+    name: raw.name,
+    phase: raw.phase || null,
+    ready: Boolean(raw.ready),
+    restarts: raw.restarts || 0,
+    waiting: raw.waiting || null,
+    terminating: Boolean(raw.terminating),
+    lastExitCode: raw.last_exit_code ?? null,
+    lastExitReason: raw.last_exit_reason || null,
+    startedAt: toDate(raw.started_at),
   };
 }
 

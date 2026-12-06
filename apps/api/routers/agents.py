@@ -1,10 +1,12 @@
 """Agent metadata, OCI versions, and generated Agent OpenAPI."""
 
 import asyncio
+import json
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
+from redis.asyncio import Redis
 
 from apps.api import db
 from apps.api.enums import ErrorCode
@@ -20,6 +22,7 @@ from apps.api.schemas import (
     CreateAgentRequest,
     CreateAgentResponse,
     AgentContainerListResponse,
+    AgentContainerPod,
     AgentContainerResponse,
     AgentApiKeyListResponse,
     AgentApiKeyResponse,
@@ -43,6 +46,7 @@ from apps.api.schemas import (
     UpdateAgentRequest,
 )
 from apps.api.config import get_settings
+from apps.api.deps import get_redis
 from apps.api.services import agent_api_keys
 from apps.api.services import agent_credentials
 from apps.api.services import agent_secrets as secrets_service
@@ -55,7 +59,7 @@ from apps.api.services import usage as usage_service
 from apps.api.tasks import (
     dispatch_agent_purge,
     dispatch_build, dispatch_container_restart,
-    dispatch_container_start, dispatch_container_stop,
+    dispatch_container_start, dispatch_container_stop, dispatch_k3s_snapshot,
 )
 
 router = APIRouter(prefix="/v1/agents", tags=["agents"])
@@ -128,8 +132,30 @@ async def delete_agent(agent_id: str) -> Response:
 # 啟動是「現在開始佔資源」——綁在一起會讓「發十個版本」變成「開十個容器」。
 
 
-def _container_view(row, semver: str) -> AgentContainerResponse:
-    return AgentContainerResponse(
+def _container_view(row, semver: str, snapshot: dict | None = None) -> AgentContainerResponse:
+    settings = get_settings()
+    k3s = settings.sandbox_driver == "k3s"
+    extra: dict = {"driver": settings.sandbox_driver}
+    if k3s:
+        extra["max_replicas"] = settings.k3s_max_replicas
+    if k3s and snapshot is not None and row.status == "READY":
+        extra.update(
+            replicas=snapshot.get("replicas"),
+            ready_replicas=snapshot.get("ready"),
+            observed_at=snapshot.get("observed_at"),
+            pods=[
+                AgentContainerPod(
+                    name=pod["name"], phase=pod.get("phase"), ready=bool(pod.get("ready")),
+                    restarts=int(pod.get("restarts") or 0), waiting=pod.get("waiting"),
+                    terminating=bool(pod.get("terminating")),
+                    last_exit_code=(pod.get("last_exit") or {}).get("code"),
+                    last_exit_reason=(pod.get("last_exit") or {}).get("reason"),
+                    started_at=pod.get("started_at"),
+                )
+                for pod in snapshot.get("pods") or []
+            ],
+        )
+    return AgentContainerResponse(**extra,
         container_id=str(row.id),
         agent_id=str(row.agent_id),
         agent_version=semver,
@@ -143,15 +169,46 @@ def _container_view(row, semver: str) -> AgentContainerResponse:
     )
 
 
+async def _k3s_snapshots(redis: Redis, agent_id, rows) -> dict[str, dict]:
+    """k3s 模式：讀 worker 寫的 Pod 清單快照；太舊就請 worker 補一次（同一個 Agent 5 秒內只派一次）。
+
+    api 不連 k3s（沒有 kubeconfig，也不該有），所以這裡回的永遠是快照，最多慢幾秒。
+    """
+    live = [row for row in rows if row.status == "READY"]
+    if not live:
+        return {}
+    raw = await redis.mget([container_service.resident_snapshot_key(row.id) for row in live])
+    snapshots: dict[str, dict] = {}
+    stale = False
+    now = datetime.now(UTC)
+    for row, value in zip(live, raw):
+        if value is None:
+            stale = True
+            continue
+        snapshot = json.loads(value)
+        snapshots[str(row.id)] = snapshot
+        observed = datetime.fromisoformat(snapshot["observed_at"]) if snapshot.get("observed_at") else None
+        if observed is None or (now - observed).total_seconds() > container_service.SNAPSHOT_REFRESH_SECONDS:
+            stale = True
+    if stale and await redis.set(container_service.snapshot_refresh_key(agent_id), "1",
+                                 nx=True, ex=container_service.SNAPSHOT_REFRESH_SECONDS):
+        await asyncio.to_thread(dispatch_k3s_snapshot, str(agent_id))
+    return snapshots
+
+
 @router.get("/{agent_id}/containers", response_model=AgentContainerListResponse)
-async def list_agent_containers(agent_id: str) -> AgentContainerListResponse:
+async def list_agent_containers(
+    agent_id: str, redis: Redis = Depends(get_redis),
+) -> AgentContainerListResponse:
     async with db.connection() as conn:
         agent = await service.load_agent(conn, agent_id)
         rows = await container_service.list_containers(conn, agent.id)
-        items = [
-            _container_view(row, await container_service.semver_of(conn, row.agent_version_id))
-            for row in rows
-        ]
+        semvers = [await container_service.semver_of(conn, row.agent_version_id) for row in rows]
+    snapshots = {}
+    if get_settings().sandbox_driver == "k3s":
+        snapshots = await _k3s_snapshots(redis, agent.id, rows)
+    items = [_container_view(row, semver, snapshots.get(str(row.id)))
+             for row, semver in zip(rows, semvers)]
     return AgentContainerListResponse(items=items)
 
 
