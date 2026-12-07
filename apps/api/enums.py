@@ -55,14 +55,44 @@ class AgentSourceType(StrEnum):
 
 
 class ApplicationType(StrEnum):
-    """Application 做什麼（specs/application.md）。只是範本與顯示用；網路怎麼進來看 `spec.expose`。
+    """Application 做什麼（specs/application.md）。
 
-    CronJob / ETL / Worker 是下一階段（roadmap P1）。
+    - 服務（api / mcp / agent）：常駐、聽 port，平台給網址。`mcp` 多一道 MCP 檢查。
+    - 排程工作（cronjob / etl）：跑完就結束，照 `spec.job.schedule` 或手動觸發；兩者運作相同，只是名稱。
+    Worker 是下一階段。
     """
 
     API = "api"
     MCP = "mcp"
     AGENT = "agent"
+    CRONJOB = "cronjob"
+    ETL = "etl"
+
+    @property
+    def is_job(self) -> bool:
+        return self in {self.CRONJOB, self.ETL}
+
+
+class JobRunStatus(StrEnum):
+    """排程工作的一次執行（specs/application.md〈排程工作〉）。
+
+    PENDING（登記了、還沒交給 k3s）→ RUNNING → SUCCEEDED / FAILED
+    """
+
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {self.SUCCEEDED, self.FAILED}
+
+
+class JobRunTrigger(StrEnum):
+    SCHEDULE = "SCHEDULE"
+    MANUAL = "MANUAL"
+    RERUN = "RERUN"
 
 
 class DeploymentStatus(StrEnum):
@@ -108,7 +138,7 @@ class ErrorCode(StrEnum):
     #: HTTP 502，可重試。與 EGRESS_BLOCKED 的分界是「該不該重試」。
     EGRESS_FAILED = "EGRESS_FAILED"
     USER_CODE_ERROR = "USER_CODE_ERROR"
-    #: Application 的新版本沒能上線（`details.stage` ∈ CONFIG / APPLY / ROLLOUT）。只出現在部署的 `error`。
+    #: Application 的新版本沒能上線（`details.stage` ∈ CONFIG / IMAGE / APPLY / ROLLOUT / MCP）。只出現在部署的 `error`。
     DEPLOYMENT_FAILED = "DEPLOYMENT_FAILED"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 

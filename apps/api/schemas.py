@@ -15,7 +15,8 @@ from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from apps.api.enums import (
-    AgentSourceType, AgentVersionStatus, ApplicationType, DeploymentStatus, ErrorCode, EventType,
+    AgentSourceType, AgentVersionStatus, ApplicationType, DeploymentStatus, ErrorCode, EventType, JobRunStatus,
+    JobRunTrigger,
 )
 
 
@@ -794,8 +795,63 @@ class EgressAllowRule(StrictRequest):
         return sorted(set(value))
 
 
+#: k3s CronJob 認得的縮寫。
+_CRON_MACROS = {"@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"}
+#: 排程工作的欄位以外、只有服務才用的 spec 欄位（排程工作不能設）。
+SERVICE_ONLY_SPEC_FIELDS = ("port", "health_path", "mcp_path", "replicas", "expose")
+
+
+class JobSpec(StrictRequest):
+    """排程工作（type = cronjob / etl）怎麼跑。服務類型不能設。"""
+
+    #: cron 寫法（5 欄，例 `0 2 * * *` = 每天 02:00）或 `@daily` 這類縮寫。null = 只能手動觸發。
+    schedule: str | None = Field(default=None, max_length=100)
+    #: 排程照哪個時區算（IANA 名稱，例 `Asia/Taipei`）。
+    timezone: str = Field(default="UTC", max_length=64)
+    #: 上一次還沒跑完時：`forbid` 這次跳過 / `allow` 同時跑 / `replace` 停掉舊的換新的。
+    concurrency: Literal["forbid", "allow", "replace"] = "forbid"
+    #: 最長跑多久，超過就停掉、算失敗。
+    timeout_seconds: int = Field(default=3600, ge=10, le=86400)
+    #: 程式失敗（結束代碼不是 0）時再試幾次。
+    retries: int = Field(default=0, ge=0, le=10)
+
+    @field_validator("schedule")
+    @classmethod
+    def _schedule(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = " ".join(value.split())
+        if not value:
+            return None
+        if value.startswith("@"):
+            if value not in _CRON_MACROS:
+                raise ValueError(f"unknown schedule {value!r}; use 5 cron fields or one of "
+                                 f"{', '.join(sorted(_CRON_MACROS))}")
+            return value
+        from croniter import croniter
+
+        if len(value.split(" ")) != 5 or not croniter.is_valid(value):
+            raise ValueError(f"{value!r} is not a cron schedule: use 5 fields (minute hour day month weekday), "
+                             "e.g. '0 2 * * *' for 02:00 every day; set the time zone in timezone")
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def _timezone(cls, value: str) -> str:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError(f"unknown time zone {value!r}; use an IANA name such as UTC or Asia/Taipei") from None
+        return value
+
+
 class ApplicationSpec(StrictRequest):
-    """一個 Application 怎麼跑。存進 revision 後不再改變。"""
+    """一個 Application 怎麼跑。存進 revision 後不再改變。
+
+    服務（api / mcp / agent）用 port、health_path、replicas、expose；排程工作（cronjob / etl）用 `job`。
+    """
 
     #: 容器自己監聽的 port。容器不是 root，所以要 ≥ 1024。
     port: int = Field(default=8080, ge=1024, le=65535)
@@ -814,6 +870,8 @@ class ApplicationSpec(StrictRequest):
     expose: Literal["public", "none"] = "public"
     #: 允許連出去的網段。空 = 什麼都連不到（含 DNS）。
     egress: list[EgressAllowRule] = Field(default_factory=list, max_length=20)
+    #: 排程工作的設定（type = cronjob / etl 才有，省略 = 全用預設）。
+    job: JobSpec | None = None
 
     @field_validator("env")
     @classmethod
@@ -927,10 +985,56 @@ class ApplicationResponse(BaseModel):
     endpoint: str | None
     live_revision: ApplicationRevisionResponse | None
     latest_deployment: DeploymentResponse | None
+    #: 排程工作（cronjob / etl）的排程狀況；服務類型是 null。
+    schedule: "ApplicationScheduleResponse | None" = None
     #: 刪除已登記，平台正在收資源。
     deleting: bool
     created_at: datetime
     updated_at: datetime
+
+
+class ApplicationScheduleResponse(BaseModel):
+    """看的是**線上版本**的排程（不是還沒部署的 spec）。"""
+
+    schedule: str | None
+    timezone: str | None
+    paused: bool
+    #: 下一次排程執行的時間（UTC）。沒上線、沒排程、暫停中是 null。
+    next_run_at: datetime | None
+
+
+ApplicationResponse.model_rebuild()
+
+
+class ApplicationRunResponse(BaseModel):
+    run_id: str
+    application_name: str
+    #: 用哪個版本跑的。
+    revision: int | None
+    trigger: JobRunTrigger
+    status: JobRunStatus
+    #: 重跑的話，是重跑哪一筆。
+    rerun_of: str | None
+    job_name: str
+    actor: str | None
+    #: 排程本來該跑的時間（排程觸發才有）。
+    scheduled_at: datetime | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    exit_code: int | None
+    #: 失敗原因：Error（程式結束代碼不是 0）、OOMKilled、DeadlineExceeded（超過 timeout_seconds）、
+    #: ImagePullBackOff 等拉不到 image、Disappeared（k3s 裡的 Job 不見了）。
+    reason: str | None
+    message: str | None
+    #: log 最後 64 KB。只有單筆查詢（`GET …/runs/{id}`）有，清單裡是 null。
+    log_tail: str | None = None
+    log_truncated: bool
+
+
+class ApplicationRunListResponse(BaseModel):
+    items: list[ApplicationRunResponse]
+    next_cursor: str | None
 
 
 class ApplicationListResponse(BaseModel):

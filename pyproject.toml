@@ -18,6 +18,8 @@ dependencies = [
     "fastmcp>=2.14.0",
     "jsonschema>=4.23",
     "cryptography>=43",   # per-agent LLM 憑證的靜態加密（ZEN-012）
+    "croniter>=6.0",      # 排程工作：驗證 cron 寫法、算下一次執行時間
+    "tzdata>=2024.1",     # 排程工作的時區（slim image 沒有系統時區資料）
 ]
 
 [project.optional-dependencies]

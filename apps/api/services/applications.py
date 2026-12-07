@@ -1,4 +1,4 @@
-"""Application：使用者自己開 port 的服務（specs/application.md）。
+"""Application：使用者自己開 port 的服務與排程工作（specs/application.md）。
 
 api 這側只寫期望狀態（spec、revision、PENDING 的部署），然後發任務給 worker。
 k3s 只有 worker 碰（`apps/sandbox/drivers/k3s_apps.py`）；api 沒有 kubeconfig。
@@ -11,22 +11,27 @@ import ipaddress
 import json
 import re
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
 
 from apps.api.config import get_settings
-from apps.api.enums import DeploymentStatus, ErrorCode
+from apps.api.enums import ApplicationType, DeploymentStatus, ErrorCode, JobRunStatus, JobRunTrigger
 from apps.api.errors import ZentraError, not_found
 from apps.api.ids import uuid7
-from apps.api.rows import Application, ApplicationDeployment, ApplicationRevision, ApplicationSecret
+from apps.api.rows import Application, ApplicationDeployment, ApplicationRevision, ApplicationRun, ApplicationSecret
 from apps.api.schemas import (
     APPLICATION_MAX_SECRETS,
     APPLICATION_SECRET_NAME_PATTERN,
     ApplicationResponse,
+    SERVICE_ONLY_SPEC_FIELDS,
     ApplicationRevisionResponse,
+    ApplicationRunResponse,
+    ApplicationScheduleResponse,
     ApplicationSecretResponse,
     ApplicationSpec,
+    JobSpec,
     CreateApplicationRequest,
     DeploymentResponse,
     UpdateApplicationRequest,
@@ -53,8 +58,29 @@ def endpoint_url(name: str, spec: dict[str, Any]) -> str | None:
     return f"{settings.apps_public_scheme}://{name}.{settings.apps_domain}{suffix}"
 
 
-def check_spec(spec: ApplicationSpec) -> dict[str, Any]:
-    """平台設定相關的檢查（schema 檢查不到的部分），回傳要存的 dict。"""
+def is_job(app_type: str) -> bool:
+    return ApplicationType(app_type).is_job
+
+
+def check_spec(spec: ApplicationSpec, app_type: str) -> dict[str, Any]:
+    """平台設定相關的檢查（schema 檢查不到的部分），回傳要存的 dict。
+
+    排程工作（cronjob / etl）不用 port、健康檢查、網址：明寫了就 422，沒寫就不存；`job` 省略 = 全用預設。
+    服務類型不能有 `job`。
+    """
+    if is_job(app_type):
+        given = sorted(set(SERVICE_ONLY_SPEC_FIELDS) & spec.model_fields_set)
+        if given:
+            raise ZentraError(
+                ErrorCode.VALIDATION_ERROR,
+                f"{', '.join(given)} only apply to services; a {app_type} has no port or URL "
+                "(set spec.job for its schedule)", 422, details={"field": f"spec.{given[0]}"})
+        if spec.job is None:
+            spec = spec.model_copy(update={"job": JobSpec()})
+    elif spec.job is not None:
+        raise ZentraError(ErrorCode.VALIDATION_ERROR,
+                          f"spec.job only applies to cronjob / etl applications, not {app_type}", 422,
+                          details={"field": "spec.job"})
     settings = get_settings()
     if spec.replicas > settings.apps_max_replicas:
         raise ZentraError(
@@ -73,15 +99,20 @@ def check_spec(spec: ApplicationSpec) -> dict[str, Any]:
                     f"{rule.cidr} is part of the platform network {blocked}, which applications can never reach",
                     422,
                     details={"field": f"spec.egress[{index}].cidr"})
-    return spec_dict(spec)
+    stored = spec_dict(spec)
+    if is_job(app_type):
+        for field in SERVICE_ONLY_SPEC_FIELDS:
+            stored.pop(field, None)
+    return stored
 
 
 def spec_dict(spec: ApplicationSpec) -> dict[str, Any]:
     """要存、要算雜湊的 spec。`mcp_path` 沒設就不放這個鍵：加這個欄位之前存的 spec 雜湊不變，
     同 image 重新部署不會多出一個版本，舊的 Idempotency-Key 也照樣對得上。"""
     stored = spec.model_dump(mode="json")
-    if stored.get("mcp_path") is None:
-        stored.pop("mcp_path", None)
+    for optional in ("mcp_path", "job"):  # 沒設就不放（理由同上；job 只有排程工作有）
+        if stored.get(optional) is None:
+            stored.pop(optional, None)
     return stored
 
 
@@ -138,7 +169,9 @@ async def deployment_views(
         conn, {r.revision_id for r in rows} | {r.previous_revision_id for r in rows if r.previous_revision_id})
     views = []
     for row in rows:
-        revision = revisions[row.revision_id]
+        revision = revisions.get(row.revision_id)
+        if revision is None:  # Application 剛好在這時刪完（版本跟著 CASCADE 掉了）
+            continue
         previous = revisions.get(row.previous_revision_id) if row.previous_revision_id else None
         views.append(DeploymentResponse(
             deployment_id=str(row.id), application_id=str(app.id), application_name=app.name,
@@ -155,14 +188,40 @@ async def application_view(conn: asyncpg.Connection, app: Application) -> Applic
     rec = await conn.fetchrow(
         f"SELECT {ApplicationDeployment.returning()} FROM application_deployments "
         "WHERE application_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1", app.id)
-    latest = (await deployment_views(conn, app, [ApplicationDeployment.from_row(rec)]))[0] if rec else None
+    latest_views = await deployment_views(conn, app, [ApplicationDeployment.from_row(rec)]) if rec else []
+    latest = latest_views[0] if latest_views else None
     return ApplicationResponse(
         application_id=str(app.id), name=app.name, type=app.type, description=app.description,
         spec=app.spec,
         endpoint=endpoint_url(app.name, live.spec) if live is not None else None,
         live_revision=revision_view(live) if live is not None else None,
-        latest_deployment=latest, deleting=app.deleting_at is not None,
+        latest_deployment=latest, schedule=schedule_view(app, live), deleting=app.deleting_at is not None,
         created_at=app.created_at, updated_at=app.updated_at)
+
+
+def next_run_at(schedule: str | None, timezone: str | None, *, after: datetime | None = None) -> datetime | None:
+    """cron 寫法在那個時區的下一次時間，回 UTC。"""
+    if not schedule:
+        return None
+    from zoneinfo import ZoneInfo
+
+    from croniter import croniter
+
+    zone = ZoneInfo(timezone or "UTC")
+    start = (after or datetime.now(UTC)).astimezone(zone)
+    return croniter(schedule, start).get_next(datetime).astimezone(UTC)
+
+
+def schedule_view(app: Application, live: ApplicationRevision | None) -> ApplicationScheduleResponse | None:
+    if not is_job(app.type):
+        return None
+    job = (live.spec if live is not None else app.spec).get("job") or {}
+    paused = app.schedule_paused_at is not None
+    upcoming = None
+    if live is not None and not paused and app.deleting_at is None:
+        upcoming = next_run_at(job.get("schedule"), job.get("timezone"))
+    return ApplicationScheduleResponse(schedule=job.get("schedule"), timezone=job.get("timezone"),
+                                       paused=paused, next_run_at=upcoming)
 
 
 def _page(rows: list, limit: int) -> tuple[list, str | None]:
@@ -237,7 +296,7 @@ def _not_deleting(app: Application) -> None:
 
 
 async def create_application(conn: asyncpg.Connection, body: CreateApplicationRequest) -> Application:
-    spec = check_spec(body.spec)
+    spec = check_spec(body.spec, body.type.value)
     try:
         rec = await conn.fetchrow(
             f"INSERT INTO applications (id, name, type, description, spec) VALUES ($1, $2, $3, $4, $5) "
@@ -254,7 +313,7 @@ async def update_application(
 ) -> Application:
     _not_deleting(app)
     description = body.description if "description" in body.model_fields_set else app.description
-    spec = check_spec(body.spec) if body.spec is not None else app.spec
+    spec = check_spec(body.spec, app.type) if body.spec is not None else app.spec
     rec = await conn.fetchrow(
         f"UPDATE applications SET description = $2, spec = $3, updated_at = now() WHERE id = $1 "
         f"RETURNING {Application.returning()}", app.id, description, spec)
@@ -324,7 +383,7 @@ async def create_deployment(
 
     # 帶了 spec 只用在這一次；成功上線後 worker 才把它存成 Application 的 spec。
     # 失敗的設定不留下來 —— 否則 CI 之後只帶 image 的部署會一直沿用壞掉的設定（實測踩過）。
-    effective = check_spec(spec) if spec is not None else app.spec
+    effective = check_spec(spec, app.type) if spec is not None else app.spec
 
     await require_secrets(conn, app, effective)
     _, digest = parse_image_ref(image_ref)
@@ -498,3 +557,120 @@ async def require_secrets(conn: asyncpg.Connection, app: Application, spec: dict
             f"spec.secrets refers to secrets that do not exist: {', '.join(missing)}; "
             f"create them with PUT /v1/applications/{app.name}/secrets/{{name}}", 422,
             details={"field": "spec.secrets", "missing": missing})
+
+
+# ── 排程工作的執行（specs/application.md〈排程工作〉）──────────────────
+
+
+def _require_job(app: Application) -> None:
+    if not is_job(app.type):
+        raise ZentraError(ErrorCode.VALIDATION_ERROR,
+                          f"runs are for cronjob / etl applications; {app.name} is {app.type}", 422,
+                          details={"field": "type"})
+
+
+def job_name(app_name: str, run_id: uuid.UUID) -> str:
+    """手動 / 重跑的 k3s Job 名稱。排程觸發的由 k3s CronJob 命名（`app-<name>-<分鐘數>`）。"""
+    return f"app-{app_name}-r-{run_id.hex[-10:]}"
+
+
+async def run_views(
+    conn: asyncpg.Connection, app: Application, rows: list[ApplicationRun], *, with_log: bool = False,
+) -> list[ApplicationRunResponse]:
+    revisions = await _revision_numbers(conn, {r.revision_id for r in rows if r.revision_id})
+    return [ApplicationRunResponse(
+        run_id=str(row.id), application_name=app.name,
+        revision=revisions[row.revision_id].number if row.revision_id in revisions else None,
+        trigger=JobRunTrigger(row.trigger), status=JobRunStatus(row.status),
+        rerun_of=str(row.rerun_of) if row.rerun_of else None, job_name=row.job_name, actor=row.actor,
+        scheduled_at=row.scheduled_at, created_at=row.created_at, started_at=row.started_at,
+        finished_at=row.finished_at, exit_code=row.exit_code, reason=row.reason, message=row.message,
+        log_tail=row.log_tail if with_log else None, log_truncated=row.log_truncated,
+    ) for row in rows]
+
+
+async def list_runs(
+    conn: asyncpg.Connection, app: Application, *, limit: int, cursor: str | None,
+) -> tuple[list[ApplicationRun], str | None]:
+    args: list[Any] = [app.id]
+    where = "application_id = $1" + _cursor_clause(cursor, args)
+    recs = await conn.fetch(
+        f"SELECT {ApplicationRun.returning()} FROM application_runs WHERE {where} "
+        f"ORDER BY created_at DESC, id DESC LIMIT ${len(args) + 1}", *args, limit + 1)
+    recs, next_cursor = _page(list(recs), limit)
+    return [ApplicationRun.from_row(rec) for rec in recs], next_cursor
+
+
+async def load_run(conn: asyncpg.Connection, app: Application, run_id: str) -> ApplicationRun:
+    try:
+        key = uuid.UUID(run_id)
+    except ValueError:
+        raise not_found("run") from None
+    rec = await conn.fetchrow(
+        f"SELECT {ApplicationRun.returning()} FROM application_runs WHERE id = $1 AND application_id = $2",
+        key, app.id)
+    if rec is None:
+        raise not_found("run")
+    return ApplicationRun.from_row(rec)
+
+
+async def create_run(
+    conn: asyncpg.Connection, app: Application, *, rerun_of: ApplicationRun | None,
+    idempotency_key: str | None, actor: str,
+) -> tuple[ApplicationRun, bool]:
+    """立刻跑一次（`rerun_of` = None）或重跑某一筆。都用**現在線上的版本**。回傳 `(執行, 是否新建)`。
+
+    呼叫端要先 `load(..., for_update=True)`（同一個 Application 的手動觸發排隊進來，才不會同時通過「沒有在跑」的檢查）。
+    """
+    _require_job(app)
+    _not_deleting(app)
+    trigger = JobRunTrigger.RERUN if rerun_of is not None else JobRunTrigger.MANUAL
+    if idempotency_key is not None:
+        rec = await conn.fetchrow(
+            f"SELECT {ApplicationRun.returning()} FROM application_runs "
+            "WHERE application_id = $1 AND idempotency_key = $2", app.id, idempotency_key)
+        if rec is not None:
+            existing = ApplicationRun.from_row(rec)
+            if existing.trigger != trigger.value or existing.rerun_of != (rerun_of.id if rerun_of else None):
+                raise ZentraError(ErrorCode.VERSION_CONFLICT,
+                                  "this Idempotency-Key was already used with a different request", 409,
+                                  details={"run_id": str(existing.id)})
+            return existing, False
+    if rerun_of is not None and not JobRunStatus(rerun_of.status).is_terminal:
+        raise ZentraError(ErrorCode.VERSION_CONFLICT, "that run has not finished yet", 409,
+                          details={"run_id": str(rerun_of.id)})
+    live = await _revision(conn, app.live_revision_id)
+    if live is None:
+        raise ZentraError(ErrorCode.VALIDATION_ERROR, "deploy an image first; there is no live version to run",
+                          422, details={"field": "live_revision"})
+    job = live.spec.get("job") or {}
+    if job.get("concurrency", "forbid") != "allow":
+        busy = await conn.fetchval(
+            "SELECT id FROM application_runs WHERE application_id = $1 AND status = ANY($2::text[]) LIMIT 1",
+            app.id, [JobRunStatus.PENDING.value, JobRunStatus.RUNNING.value])
+        if busy is not None:
+            raise ZentraError(
+                ErrorCode.VERSION_CONFLICT,
+                "a run is still in progress; wait for it (or set spec.job.concurrency to allow)", 409,
+                details={"run_id": str(busy)})
+    deployment_id = await conn.fetchval(
+        "SELECT id FROM application_deployments WHERE application_id = $1 AND revision_id = $2 AND status = $3 "
+        "ORDER BY finished_at DESC LIMIT 1", app.id, live.id, DeploymentStatus.SUCCEEDED.value)
+    run_id = uuid7()
+    rec = await conn.fetchrow(
+        "INSERT INTO application_runs (id, application_id, revision_id, deployment_id, trigger, status, rerun_of, "
+        "job_name, actor, idempotency_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) "
+        f"RETURNING {ApplicationRun.returning()}",
+        run_id, app.id, live.id, deployment_id, trigger.value, JobRunStatus.PENDING.value,
+        rerun_of.id if rerun_of else None, job_name(app.name, run_id), actor, idempotency_key)
+    return ApplicationRun.from_row(rec), True
+
+
+async def set_schedule_paused(conn: asyncpg.Connection, app: Application, paused: bool) -> Application:
+    """暫停 / 恢復排程（手動執行不受影響）。k3s 那邊由 worker 跟上（`zentra.app.sync_schedule`）。"""
+    _require_job(app)
+    _not_deleting(app)
+    rec = await conn.fetchrow(
+        "UPDATE applications SET schedule_paused_at = CASE WHEN $2 THEN COALESCE(schedule_paused_at, now()) "
+        f"ELSE NULL END, updated_at = now() WHERE id = $1 RETURNING {Application.returning()}", app.id, paused)
+    return Application.from_row(rec)

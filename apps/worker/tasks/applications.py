@@ -258,6 +258,7 @@ def _deploy(task, did: uuid.UUID) -> None:
             previous_deployment = rec["id"] if rec else None
         app_name = app.name
         app_type = app.type
+        paused = app.schedule_paused_at is not None
 
     # ── 2. 動 k3s（交易外）──────────────────────────────────────────
     from apps.sandbox.drivers.k3s_apps import RolloutFailed
@@ -276,28 +277,50 @@ def _deploy(task, did: uuid.UUID) -> None:
         target = _target(app_name, app_type, did, revision, _pull_secret(driver, revision.image_ref))
         if secrets:
             driver.ensure_env_secret(target, secrets)
-        driver.apply(target, timeout_seconds=timeout)
-        mcp_check = driver.wait_rollout(target, timeout_seconds=timeout)
+        if _is_job(app_type):
+            # 排程工作：換掉下次排程要用的版本就算上線，不會現在跑（specs/application.md〈排程工作〉）。
+            driver.apply_job(target, paused=paused)
+            mcp_check = None
+        else:
+            driver.apply(target, timeout_seconds=timeout)
+            mcp_check = driver.wait_rollout(target, timeout_seconds=timeout)
     except RolloutFailed as exc:
         log.warning("deployment failed app=%s deployment=%s stage=%s: %s", app_name, did, exc.stage, exc)
         if exc.stage not in ("IMAGE", "CONFIG"):  # 這兩種還沒動到 k3s 的 workload，不用退
-            _restore(driver, app_name, app_type, previous, previous_deployment, timeout)
-        driver.prune_env_secrets(app_name, keep_on_failure)
+            _restore(driver, app_name, app_type, previous, previous_deployment, timeout, paused=paused)
+        driver.prune_env_secrets(app_name, _keep(driver, app_name, app_type, keep_on_failure))
         _finish(did, DeploymentStatus.FAILED, error=_error(str(exc), exc.stage, exc.details))
         return
     except Exception as exc:
         log.exception("deployment crashed app=%s deployment=%s", app_name, did)
-        _restore(driver, app_name, app_type, previous, previous_deployment, timeout)
-        driver.prune_env_secrets(app_name, keep_on_failure)
+        _restore(driver, app_name, app_type, previous, previous_deployment, timeout, paused=paused)
+        driver.prune_env_secrets(app_name, _keep(driver, app_name, app_type, keep_on_failure))
         _finish(did, DeploymentStatus.FAILED, error=_error(f"unexpected error: {type(exc).__name__}", "APPLY"))
         return
-    driver.prune_env_secrets(app_name, {str(did)})
+    driver.prune_env_secrets(app_name, _keep(driver, app_name, app_type, {str(did)}))
     _finish(did, DeploymentStatus.SUCCEEDED, live_revision_id=revision.id, mcp_check=mcp_check)
     log.info("deployment succeeded app=%s revision=%s", app_name, revision.number)
 
 
+def _is_job(app_type: str) -> bool:
+    from apps.api.enums import ApplicationType
+
+    return ApplicationType(app_type).is_job
+
+
+def _keep(driver, app_name: str, app_type: str, keep: set[str]) -> set[str]:
+    """清機密快照時要留的部署 id：線上那次 + 還在跑的 Job 用到的（排程工作換版時舊版可能還在跑）。"""
+    if not _is_job(app_type):
+        return keep
+    try:
+        return keep | driver.active_job_deployments(app_name)
+    except Exception:  # noqa: BLE001 —— 讀不到就保守一點：這次不清
+        log.exception("could not list running jobs of app %s; keeping all secret snapshots", app_name)
+        return keep | {"*"}
+
+
 def _restore(driver, app_name: str, app_type: str, previous: ApplicationRevision | None,
-             previous_deployment: uuid.UUID | None, timeout: int) -> None:
+             previous_deployment: uuid.UUID | None, timeout: int, *, paused: bool = False) -> None:
     """新版沒上線：退回原本的版本；第一次部署就整組收掉，不留一半的東西。失敗只記 log。"""
     try:
         if previous is None or previous_deployment is None:
@@ -305,6 +328,9 @@ def _restore(driver, app_name: str, app_type: str, previous: ApplicationRevision
             return
         target = _target(app_name, app_type, previous_deployment, previous,
                          _pull_secret(driver, previous.image_ref))
+        if _is_job(app_type):
+            driver.apply_job(target, paused=paused)
+            return
         driver.apply(target, timeout_seconds=timeout)
         driver.wait_rollout(target, timeout_seconds=timeout, fail_fast=False)
     except Exception:
@@ -417,3 +443,249 @@ def _jsonb(value: dict):
     from psycopg.types.json import Jsonb
 
     return Jsonb(value)
+
+
+# ── 排程工作的執行（specs/application.md〈排程工作〉）──────────────────
+#
+# - 手動 / 重跑：api 寫一筆 PENDING 的 application_runs → `start_run` 建 k3s Job → RUNNING。
+# - 排程：k3s 的 CronJob 自己建 Job；`sync_runs` 看到沒登記過的 Job 就補一筆（trigger SCHEDULE）。
+# - 結果：`sync_runs` 每 10 秒看一次 Job，跑完的記下結果與 log 最後 64 KB，然後刪掉 Job（DB 才是長期紀錄）。
+
+#: 每個 Application 留幾筆執行紀錄。
+MAX_RUNS_PER_APP = 100
+#: PENDING 超過這麼久還沒有 Job = 任務遺失，重派一次。
+RUN_REDISPATCH_SECONDS = 60
+SYNC_LOCK_KEY = "app_runs:sync"
+
+
+def _finish_run(conn, run_id: uuid.UUID, outcome: dict, log_text: str | None = None,
+                truncated: bool = False, finished_at=None, started_at=None) -> None:
+    conn.execute(
+        "UPDATE application_runs SET status = %(status)s, exit_code = %(exit)s, reason = %(reason)s, "
+        "message = %(message)s, log_tail = COALESCE(%(log)s, log_tail), log_truncated = %(trunc)s, "
+        "finished_at = COALESCE(%(fin)s, now()), started_at = COALESCE(started_at, %(start)s, %(fin)s, now()) "
+        "WHERE id = %(id)s AND status IN ('PENDING', 'RUNNING')",
+        {"id": run_id, "status": outcome["status"], "exit": outcome.get("exit_code"),
+         "reason": outcome.get("reason"), "message": (outcome.get("message") or "")[:4000] or None,
+         "log": log_text, "trunc": truncated, "fin": finished_at, "start": started_at})
+
+
+@celery_app.task(name="zentra.app.start_run", bind=True, max_retries=None, acks_late=True)
+def start_run(self, run_id: str) -> None:
+    """把一筆手動 / 重跑的執行交給 k3s（建 Job）。只處理還是 PENDING 的；Job 已經在就當成功（重送）。"""
+    from apps.api.rows import ApplicationRun
+    from apps.sandbox.drivers.k3s_apps import RolloutFailed
+
+    rid = uuid.UUID(run_id)
+    with db.transaction() as conn:
+        rec = conn.execute(f"SELECT {ApplicationRun.returning()} FROM application_runs WHERE id = %(id)s",
+                           {"id": rid}).fetchone()
+        if rec is None:
+            return
+        run = ApplicationRun.from_row(rec)
+        if run.status != "PENDING":
+            return
+        app = Application.from_row(conn.execute(
+            f"SELECT {Application.returning()} FROM applications WHERE id = %(id)s",
+            {"id": run.application_id}).fetchone())
+        if app.deleting_at is not None or run.revision_id is None:
+            _finish_run(conn, rid, {"status": "FAILED", "reason": "Cancelled",
+                                    "message": "the application is being deleted" if app.deleting_at
+                                    else "the version this run uses no longer exists"})
+            return
+        revision = _revision(conn, run.revision_id)
+        ciphertexts = _secret_ciphertexts(conn, app.id, revision)
+    try:
+        driver = _k3s()
+    except NotConfigured as exc:
+        with db.transaction() as conn:
+            _finish_run(conn, rid, {"status": "FAILED", "reason": "NotConfigured", "message": str(exc)})
+        return
+    deployment_id = run.deployment_id or rid
+    try:
+        _check_platform(driver, revision)
+        target = _target(app.name, app.type, deployment_id, revision, _pull_secret(driver, revision.image_ref))
+        secrets = _secret_values(revision, ciphertexts)
+        if secrets:
+            # 線上那次部署的快照通常已經在（建了就不改）；被清掉了才用現在的值補建。
+            driver.ensure_env_secret(target, secrets)
+        driver.start_job(target, job_name=run.job_name, run_id=str(rid))
+    except RolloutFailed as exc:
+        with db.transaction() as conn:
+            _finish_run(conn, rid, {"status": "FAILED", "reason": exc.stage, "message": str(exc)})
+        return
+    with db.transaction() as conn:
+        conn.execute("UPDATE application_runs SET status = 'RUNNING' WHERE id = %(id)s AND status = 'PENDING'",
+                     {"id": rid})
+    log.info("run started app=%s run=%s job=%s", app.name, rid, run.job_name)
+
+
+@celery_app.task(name="zentra.app.sync_schedule")
+def sync_schedule(application_id: str) -> None:
+    """讓 k3s 的 CronJob 跟上 DB 的暫停 / 恢復。沒有 CronJob（沒排程、還沒上線）就沒事。"""
+    with db.connection() as conn:
+        rec = conn.execute(f"SELECT {Application.returning()} FROM applications WHERE id = %(id)s",
+                           {"id": uuid.UUID(application_id)}).fetchone()
+    if rec is None:
+        return
+    app = Application.from_row(rec)
+    try:
+        driver = _k3s()
+    except NotConfigured:
+        return
+    driver.set_paused(app.name, app.schedule_paused_at is not None)
+
+
+def _parse_time(value: str | None):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+@celery_app.task(name="zentra.app.sync_runs")
+def sync_runs() -> None:
+    """每 10 秒：k3s 的 Job → application_runs。補登記排程觸發的、記下跑完的結果與 log、刪掉跑完的 Job。"""
+    redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    if not redis.set(SYNC_LOCK_KEY, "1", nx=True, ex=120):
+        return  # 上一輪還在跑
+    try:
+        _sync_runs()
+    finally:
+        redis.delete(SYNC_LOCK_KEY)
+
+
+def _sync_runs() -> None:
+    from kubernetes.client.rest import ApiException
+
+    from apps.api.rows import ApplicationRun
+
+    try:
+        driver = _k3s()
+    except NotConfigured:
+        return
+    # 1. k3s 現況（交易外）。
+    try:
+        jobs = driver.jobs()
+    except ApiException as exc:
+        log.warning("could not list jobs: %s %s", exc.status, exc.reason)
+        return
+    names = [job["name"] for job in jobs]
+    now = datetime.now(UTC)
+    # 2. 對照 DB。
+    with db.transaction() as conn:
+        known = {rec["job_name"]: ApplicationRun.from_row(rec) for rec in conn.execute(
+            f"SELECT {ApplicationRun.returning()} FROM application_runs WHERE job_name = ANY(%(n)s)",
+            {"n": names}).fetchall()}
+        open_runs = [ApplicationRun.from_row(rec) for rec in conn.execute(
+            f"SELECT {ApplicationRun.returning()} FROM application_runs WHERE status IN ('PENDING', 'RUNNING')"
+        ).fetchall()]
+        apps = {rec["name"]: rec["id"] for rec in conn.execute(
+            "SELECT id, name FROM applications WHERE name = ANY(%(n)s)",
+            {"n": sorted({job["app"] for job in jobs if job["app"]})}).fetchall()}
+        for job in jobs:
+            if job["name"] in known or job["run_id"] or job["app"] not in apps:
+                continue
+            # 排程觸發的：補登記。
+            app_id = apps[job["app"]]
+            revision_id = conn.execute(
+                "SELECT id FROM application_revisions WHERE application_id = %(a)s AND number = %(n)s",
+                {"a": app_id, "n": job["revision"]}).fetchone() if job["revision"] else None
+            deployment_ok = None
+            if job["deployment_id"]:
+                deployment_ok = conn.execute("SELECT id FROM application_deployments WHERE id = %(d)s",
+                                             {"d": uuid.UUID(job["deployment_id"])}).fetchone()
+            rec = conn.execute(
+                "INSERT INTO application_runs (id, application_id, revision_id, deployment_id, trigger, status, "
+                "job_name, scheduled_at, created_at, started_at) VALUES (%(id)s, %(app)s, %(rev)s, %(dep)s, "
+                "'SCHEDULE', 'RUNNING', %(job)s, %(sched)s, %(created)s, %(started)s) "
+                f"ON CONFLICT (job_name) DO NOTHING RETURNING {ApplicationRun.returning()}",
+                {"id": _uuid7(), "app": app_id, "rev": revision_id["id"] if revision_id else None,
+                 "dep": deployment_ok["id"] if deployment_ok else None, "job": job["name"],
+                 "sched": _parse_time(job["scheduled_at"]), "created": job["created_at"] or now,
+                 "started": job["started_at"]}).fetchone()
+            if rec is not None:
+                known[job["name"]] = ApplicationRun.from_row(rec)
+                log.info("scheduled run recorded app=%s job=%s", job["app"], job["name"])
+        for job in jobs:
+            run = known.get(job["name"])
+            if run is not None and job["outcome"] is None and job["started_at"] and run.started_at is None:
+                conn.execute("UPDATE application_runs SET status = 'RUNNING', started_at = %(s)s "
+                             "WHERE id = %(id)s AND status IN ('PENDING', 'RUNNING')",
+                             {"id": run.id, "s": job["started_at"]})
+    # 還在跑的：存一份 log 快照。超時時 k3s 會立刻刪掉容器，結束後就讀不到了（實測 log 全空），
+    # 這時留下的是最後一次快照（最多晚 10 秒）。
+    for job in jobs:
+        run = known.get(job["name"])
+        if run is None or job["outcome"] is not None or not job["pods"] or not _is_open(run.status):
+            continue
+        try:
+            text, truncated = driver.job_log(job["pods"])
+        except ApiException:
+            continue
+        if text:
+            with db.transaction() as conn:
+                conn.execute("UPDATE application_runs SET log_tail = %(log)s, log_truncated = %(t)s "
+                             "WHERE id = %(id)s AND status IN ('PENDING', 'RUNNING')",
+                             {"id": run.id, "log": text, "t": truncated})
+    # 3. 跑完的：讀 log（交易外）→ 寫結果 → 刪 Job。
+    finished = [job for job in jobs if job["outcome"] is not None]
+    changed = False
+    for job in finished:
+        run = known.get(job["name"])
+        text, truncated = ("", False)
+        if run is not None and _is_open(run.status):
+            try:
+                text, truncated = driver.job_log(job["pods"])
+            except ApiException:
+                log.warning("could not read the log of job %s", job["name"])
+            with db.transaction() as conn:
+                # 讀不到（容器已經被收掉）就留著跑的時候存的快照。
+                if text:
+                    _finish_run(conn, run.id, job["outcome"], text, truncated, job["finished_at"], job["started_at"])
+                else:
+                    _finish_run(conn, run.id, job["outcome"], None, run.log_truncated, job["finished_at"],
+                                job["started_at"])
+            changed = True
+            log.info("run finished app=%s job=%s status=%s reason=%s", job["app"], job["name"],
+                     job["outcome"]["status"], job["outcome"].get("reason"))
+        try:
+            driver.delete_job(job["name"])  # 停掉（拉不到 image 這種）並收掉；紀錄已經在 DB
+        except ApiException:
+            log.warning("could not delete job %s", job["name"])
+    # 4. DB 說在跑、k3s 卻沒有 Job 的。
+    present = set(names)
+    redispatch = []
+    with db.transaction() as conn:
+        for run in open_runs:
+            if run.job_name in present:
+                continue
+            age = (now - run.created_at).total_seconds()
+            if run.status == "PENDING":
+                if age > RUN_REDISPATCH_SECONDS:
+                    redispatch.append(run.id)
+                continue
+            if age > 30:  # 剛建的 Job 可能這一輪還沒列到
+                _finish_run(conn, run.id, {"status": "FAILED", "reason": "Disappeared",
+                                           "message": "the job is gone from k3s before it reported a result "
+                                                      "(deleted by hand, or the node was reset)"})
+                changed = True
+        if changed:
+            conn.execute(
+                "DELETE FROM application_runs WHERE id IN (SELECT id FROM (SELECT id, row_number() OVER "
+                "(PARTITION BY application_id ORDER BY created_at DESC, id DESC) AS n FROM application_runs) t "
+                "WHERE t.n > %(max)s) AND status IN ('SUCCEEDED', 'FAILED')", {"max": MAX_RUNS_PER_APP})
+    for run_id in redispatch:
+        start_run.apply_async(args=[str(run_id)], queue="q.build")
+
+
+def _is_open(status: str) -> bool:
+    return status in ("PENDING", "RUNNING")
+
+
+def _uuid7():
+    from apps.api.ids import uuid7
+
+    return uuid7()

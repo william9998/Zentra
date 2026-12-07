@@ -1,10 +1,11 @@
-# Application：自己開 port 的服務（API / MCP / Agent）
+# Application：自己開 port 的服務（API / MCP / Agent）與排程工作（CronJob / ETL）
 
 Agent（`specs/agent.md`）是「平台收請求、容器來拿工作」。Application 相反：**容器自己聽一個 port**，平台把它部署到 k3s、給一個對外網址。
+排程工作（`cronjob` / `etl`）則是跑完就結束的程式：照排程或手動觸發，每次執行留紀錄（見〈排程工作〉）。
 不需要 Zentra SDK，任何語言、任何框架都可以。只跑在 k3s（`deploy/k3s/README.md`），Docker 模式沒有 Application。
 
-範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow + 任何 CI 都能用的 `zentra-deploy.sh`）。
-Console：`/console/applications`（清單、建立、私有 registry）· `/console/applications/{name}`（部署、紀錄與失敗原因、版本與回滾、執行狀況、log、機密、設定、刪除）。
+範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· `examples/hello-etl/`（排程工作）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow + 任何 CI 都能用的 `zentra-deploy.sh`）。
+Console：`/console/applications`（清單、建立、私有 registry）· `/console/applications/{name}`（部署、紀錄與失敗原因、版本與回滾、執行狀況、log、機密、設定、刪除；排程工作另有執行紀錄、立刻跑、重跑、暫停排程）。
 
 程式：REST `apps/api/routers/applications.py` · 邏輯 `apps/api/services/applications.py` · 加密 `apps/api/services/apps_vault.py` · 部署任務 `apps/worker/tasks/applications.py` · k3s 資源 `apps/sandbox/drivers/k3s_apps.py`。
 
@@ -31,7 +32,10 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 | Deployment | 一次「把某個 revision 帶上線」的請求 | 狀態會走，結束後不變 |
 
 名稱：小寫英數與 `-`，首字英文、尾字不能是 `-`，最長 30。名稱決定 k3s 資源名（`app-<name>`）與網址（`<name>.<APPS_DOMAIN>`），建立後不能改。
-類型 `mcp` 每次部署多一道 MCP 檢查（見〈MCP 檢查〉）；`api` / `agent` 只是標示。CronJob / ETL / Worker 是下一階段。
+類型：
+- 服務 `api` / `mcp` / `agent`：常駐、聽 port。`mcp` 每次部署多一道 MCP 檢查（見〈MCP 檢查〉）；`api` / `agent` 只是標示。
+- 排程工作 `cronjob` / `etl`：見〈排程工作〉。兩者運作完全相同，只是名稱讓人看得出用途。
+- 類型建立後不能改。Worker（常駐、不對外）是下一階段。
 
 ## spec
 
@@ -56,6 +60,9 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 | `secrets` | `{}` | 環境變數名 → 機密名稱（見〈機密〉）；≤ 50 個；同一個名字不能同時在 `env` 和 `secrets` |
 | `expose` | `public` | `public` = 對外網址；`none` = 不開網址 |
 | `egress` | `[]` | 允許連出的 IPv4 網段，≤ 20 條；`ports` 空 = 所有 port。有任何一條就同時開 DNS |
+| `job` | 排程工作才有 | 見〈排程工作〉。服務類型帶了 `422` |
+
+排程工作不用 `port`、`health_path`、`mcp_path`、`replicas`、`expose`：明寫了 `422`，沒寫就不存。`resources`、`env`、`secrets`、`egress` 兩種都用。
 
 ## 私有 registry（BYOR）
 
@@ -142,6 +149,53 @@ api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（�
 - 刪掉線上 Pod：新 Pod 約 12 秒後通過並接回流量（含啟動時間）。
 - 同 image、同設定重新部署一個早就存在的 `api` 類型 app：版本號不變（加了 `mcp_path` 欄位，舊 spec 的雜湊不受影響）。
 
+## 排程工作（`type = cronjob / etl`）
+
+跑完就結束的程式，例如每天凌晨清洗資料。容器照 image 的 `ENTRYPOINT` / `CMD` 跑，結束代碼 0 = 成功。不用開 port、不用健康檢查、沒有網址。安全基線、網路規則（連出預設全擋、照 `egress` 開）、機密都和服務一樣。
+
+```json
+{ "job": { "schedule": "0 2 * * *", "timezone": "UTC", "concurrency": "forbid",
+           "timeout_seconds": 3600, "retries": 0 },
+  "resources": { "cpu": "500m", "memory": "512Mi" }, "secrets": { "DATABASE_URL": "db-url" } }
+```
+
+| `job` 欄位 | 預設 | 規則 |
+|---|---|---|
+| `schedule` | null | cron 5 欄（分 時 日 月 星期，例 `0 2 * * *`）或 `@hourly` / `@daily` / `@weekly` / `@monthly` / `@yearly`。**null = 只能手動觸發** |
+| `timezone` | `UTC` | IANA 名稱（例 `Asia/Taipei`），排程照它算 |
+| `concurrency` | `forbid` | 上一次還沒跑完時：`forbid` 這次跳過 / `allow` 同時跑 / `replace` 停掉舊的換新的 |
+| `timeout_seconds` | 3600 | 10–86400；超過就停掉，算失敗（`DeadlineExceeded`） |
+| `retries` | 0 | 0–10；程式失敗時再試幾次（每次新的容器） |
+
+**部署不會執行**：排程工作「上線」只是換掉下次執行要用的版本（避免意外多處理一次資料）。部署當下照樣檢查 image 和架構；程式本身有沒有問題，要等下一次排程或按「立刻跑一次」。版本、回滾和服務一樣。
+
+**執行紀錄**（`application_runs`）：每次執行一筆，觸發方式 `SCHEDULE` / `MANUAL` / `RERUN`、版本、開始與結束時間、結果。
+- 狀態：`PENDING`（登記了、還沒交給 k3s）→ `RUNNING` → `SUCCEEDED` / `FAILED`（`apps/api/enums.py::JobRunStatus`）。
+- 失敗的 `reason`：`Error`（結束代碼不是 0，`exit_code` 有值）· `OOMKilled`（記憶體用完）· `DeadlineExceeded`（超過 `timeout_seconds`）· `ImagePullBackOff` 等拉不到 image / 容器設定錯（不等到 timeout，立刻判失敗並停掉）· `NetworkIsolation`（netguard 確認不了隔離）· `Disappeared`（k3s 裡的 Job 被手動刪掉）。
+- **log 最後 64 KB 存進資料庫**（`log_truncated` 表示前面截掉了）。k3s 的 Job 平台記完結果就刪，DB 是長期紀錄。跑的期間每 10 秒存一份快照：超時被停掉時 k3s 會立刻刪掉容器，這時留下的是最後一份快照（最多少最後 10 秒）。還在跑時也可以看 `GET …/logs`。
+- 每個 Application 只留最近 100 筆。
+- worker 每 10 秒同步一次，所以紀錄最多晚 10 秒出現、結束。
+
+**操作**
+- 立刻跑一次：用現在線上的版本馬上跑（暫停排程時也可以）。還有一筆在跑、且 `concurrency` 不是 `allow` → `409`。
+- 重跑：對某一筆跑完的紀錄再跑一次，用的是**現在線上的版本**（修好程式部署後，重跑昨晚失敗的那次）。新紀錄的 `rerun_of` 指向原本那筆。
+- 暫停 / 恢復排程：暫停期間不會自動觸發，正在跑的不受影響；暫停期間錯過的不補跑（恢復時重建 CronJob：k3s 原本會把 5 分鐘內錯過的那次立刻補跑，實測過）。暫停是 Application 的開關，不是 spec（不會產生新版本）。
+
+**時間**
+- 平台或 k3s 停機時錯過的排程：5 分鐘內恢復就補跑一次，超過就跳過（不會一次補一堆）。
+- `concurrency = forbid` 跳過的那次，k3s 不留任何紀錄，執行紀錄裡也看不到。
+- 失敗不會通知（告警是 roadmap P2）。
+
+實測（2026-12-07，`examples/hello-etl`）：
+- 排程：每分鐘的排程準時跑；時區設 `Asia/Taipei` 排 13:37，在 05:37 UTC 觸發。部署當下沒有執行。
+- 結果：成功；`FAIL=1` → `Error`（結束代碼 3）；記憶體 64Mi 吃爆 → `OOMKilled`（137）；跑超過 15 秒 → `DeadlineExceeded`，log 留到第 14 筆；3000 行 log → 存最後 64 KB、`log_truncated: true`；手動刪掉 k3s 的 Job → `Disappeared`。
+- 操作：手動跑、重跑（部署修好的 v3 後重跑 v2 失敗的那筆，用 v3 成功，`rerun_of` 指回原本那筆）、有一筆在跑時再按 → `409`、回滾到 v3 後 CronJob 換回 v3 的設定。
+- 暫停 / 恢復：暫停後不再觸發；恢復在分鐘中間，沒有補跑，下一次在整分。
+- 連不到平台：job 裡連 `redis:6379` → blocked。
+- 刪除 Application：CronJob、Job、執行紀錄一起收掉。
+
+k3s：有排程 → CronJob `app-<name>`（照排程建 Job `app-<name>-<分鐘數>`）；手動 / 重跑 → worker 直接建 Job `app-<name>-r-<id>`。沒有排程就沒有 CronJob。
+
 ## 網路（和 Agent 是兩套規則）
 
 | | Agent 容器（`zentra-agents`） | Application（`zentra-apps`） |
@@ -185,7 +239,7 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 |---|---|---|---|
 | `POST` | `/v1/applications` | `201` | `{name, type, description?, spec?}`。只建立，不部署。名稱重複 `422` |
 | `GET` | `/v1/applications` | `200` | 分頁 |
-| `GET` | `/v1/applications/{app}` | `200` | 含 `endpoint`、`live_revision`、`latest_deployment` |
+| `GET` | `/v1/applications/{app}` | `200` | 含 `endpoint`、`live_revision`、`latest_deployment`；排程工作另有 `schedule: {schedule, timezone, paused, next_run_at}`（線上版本的排程） |
 | `PATCH` | `/v1/applications/{app}` | `200` | `{description?, spec?}`：改**下一次部署**的設定，不會自己重新部署 |
 | `DELETE` | `/v1/applications/{app}` | `202` | 登記刪除（`deleting: true`）；worker 收掉 k3s 資源後連 revision、部署紀錄一起刪 |
 | `POST` | `/v1/applications/{app}/deployments` | `202` | `{image_ref, spec?}`，`image_ref` 是 tag 或 digest；可帶 `Idempotency-Key`（≤ 128 字）。registry 問不到 `422`，刪除中 `409` |
@@ -195,6 +249,11 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 | `GET` | `/v1/applications/{app}/status` | `200` | k3s 上的實況，見〈狀態與 log〉 |
 | `GET` | `/v1/applications/{app}/logs` | `200` | 見〈狀態與 log〉 |
 | `GET`·`PUT`·`DELETE` | `/v1/applications/{app}/secrets[/{name}]` | | 見〈機密〉 |
+| `GET` | `/v1/applications/{app}/runs` | `200` | 排程工作的執行紀錄，分頁，新的在前；不含 log |
+| `GET` | `/v1/applications/{app}/runs/{run_id}` | `200` | 單筆，含 `log_tail` |
+| `POST` | `/v1/applications/{app}/runs` | `202` | 立刻跑一次；可帶 `Idempotency-Key`。服務類型 `422`、還沒上線 `422`、有一筆在跑 `409` |
+| `POST` | `/v1/applications/{app}/runs/{run_id}/rerun` | `202` | 重跑（用現在線上的版本）；原本那筆還沒跑完 `409` |
+| `POST` | `/v1/applications/{app}/pause` · `/resume` | `200` | 暫停 / 恢復排程，冪等；回 Application |
 | `GET` | `/v1/deployments/{id}` | `200` | CI 輪詢用 |
 
 `Idempotency-Key`：同 key 同內容回同一筆（不重做、也不再問 registry），同 key 不同內容 `409 VERSION_CONFLICT`（`details.deployment_id`）。「同內容」比的是呼叫端送的字串：同一個 tag 重送算同內容，即使 tag 已經指到別的 digest。

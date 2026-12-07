@@ -3,7 +3,7 @@
 // 建立只登記名稱與基本設定，不會部署：部署在詳細頁（或 CI）帶 image 才發生。
 // 所有使用者字串一律 textContent。
 
-import { ApiError, createApplication, listApplications } from '../api.js';
+import { ApiError, createApplication, isJobApp, listApplications } from '../api.js';
 import { createErrorBox, el } from '../dom.js';
 import { statusNode } from './app-common.js';
 
@@ -30,14 +30,30 @@ const FRAME = `
             <option value="api">API</option>
             <option value="mcp">MCP</option>
             <option value="agent">Agent</option>
+            <option value="cronjob">CronJob（定時執行）</option>
+            <option value="etl">ETL（資料處理）</option>
           </select>
         </div>
-        <div class="field">
+        <div class="field" data-job-field hidden>
+          <label for="app-schedule">排程<span class="field-optional">選填</span></label>
+          <input type="text" id="app-schedule" autocomplete="off" spellcheck="false" placeholder="0 2 * * *"
+                 aria-describedby="app-schedule-hint">
+          <p class="field-hint" id="app-schedule-hint">
+            cron 寫法：分 時 日 月 星期，例 <code class="mono">0 2 * * *</code> = 每天 02:00。留空 = 只能手動觸發。
+          </p>
+        </div>
+        <div class="field" data-job-field hidden>
+          <label for="app-timezone">時區</label>
+          <input type="text" id="app-timezone" autocomplete="off" spellcheck="false" value="UTC"
+                 aria-describedby="app-timezone-hint">
+          <p class="field-hint" id="app-timezone-hint">排程照這個時區算，例 UTC、Asia/Taipei。</p>
+        </div>
+        <div class="field" data-service-field>
           <label for="app-port">容器聽的 port</label>
           <input type="text" id="app-port" inputmode="numeric" value="8080" aria-describedby="app-port-hint">
           <p class="field-hint" id="app-port-hint">1024–65535。程式要聽 0.0.0.0。</p>
         </div>
-        <div class="field">
+        <div class="field" data-service-field>
           <label for="app-health">健康檢查路徑<span class="field-optional">選填</span></label>
           <input type="text" id="app-health" autocomplete="off" spellcheck="false" placeholder="/healthz"
                  aria-describedby="app-health-hint">
@@ -88,7 +104,7 @@ export function mount(root) {
       return;
     }
     const header = el('div', 'data-row data-row--header data-row--apps');
-    for (const text of ['名稱', '最近一次部署', '線上版本', '網址']) header.appendChild(el('span', null, text));
+    for (const text of ['名稱', '最近一次部署', '線上版本', '網址 / 排程']) header.appendChild(el('span', null, text));
     list.appendChild(header);
     for (const app of rows) {
       const row = el('div', 'data-row data-row--apps');
@@ -101,7 +117,11 @@ export function mount(root) {
       row.appendChild(app.latestDeployment ? statusNode(app.latestDeployment.status)
         : el('span', 'text-secondary', '還沒部署'));
       row.appendChild(el('span', 'mono', app.liveRevision ? 'v' + app.liveRevision.number : '—'));
-      if (app.endpoint) {
+      if (app.schedule) {
+        const text = !app.schedule.schedule ? '只能手動觸發'
+          : app.schedule.schedule + '（' + app.schedule.timezone + '）' + (app.schedule.paused ? ' 已暫停' : '');
+        row.appendChild(el('span', 'mono text-secondary', text));
+      } else if (app.endpoint) {
         const url = el('a', 'mono text-break', app.endpoint);
         url.href = app.endpoint;
         url.target = '_blank';
@@ -141,6 +161,8 @@ export function mount(root) {
         port,
         healthPath: root.querySelector('#app-health').value.trim(),
         mcpPath: root.querySelector('#app-mcp-path').value.trim(),
+        schedule: root.querySelector('#app-schedule').value.trim(),
+        timezone: root.querySelector('#app-timezone').value.trim(),
       });
       location.assign('/console/applications/' + encodeURIComponent(app.name));
     } catch (error) {
@@ -154,7 +176,12 @@ export function mount(root) {
 
   const typeSelect = root.querySelector('#app-type');
   const mcpField = root.querySelector('[data-mcp-field]');
-  const onType = () => { mcpField.hidden = typeSelect.value !== 'mcp'; };
+  const onType = () => {
+    const job = isJobApp(typeSelect.value);
+    mcpField.hidden = typeSelect.value !== 'mcp';
+    for (const field of root.querySelectorAll('[data-job-field]')) field.hidden = !job;
+    for (const field of root.querySelectorAll('[data-service-field]')) field.hidden = job;
+  };
   typeSelect.addEventListener('change', onType);
   form.addEventListener('submit', onSubmit);
   render();

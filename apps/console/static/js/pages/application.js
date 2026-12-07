@@ -1,13 +1,14 @@
 // Application 詳細頁：/console/applications/{name}（specs/application.md）。
 // 名稱從網址讀（沒有前端路由器）。
 
-import { ApiError, clientError, getApplication } from '../api.js';
+import { ApiError, clientError, getApplication, isJobApp } from '../api.js';
 import { onLeave } from '../components/app-common.js';
 import { mount as mountDeploy } from '../components/app-deploy-card.js';
+import { mount as mountRuns } from '../components/app-runs-card.js';
 import { mount as mountRuntime } from '../components/app-runtime-card.js';
 import { mount as mountSecrets } from '../components/app-secrets-card.js';
 import { mount as mountSettings } from '../components/app-settings-card.js';
-import { createErrorBox, el } from '../dom.js';
+import { createErrorBox, el, formatDateTime } from '../dom.js';
 import { mount as mountShell } from '../shell.js';
 
 const PAGE = `
@@ -21,12 +22,13 @@ const PAGE = `
     <div data-error hidden></div>
     <section class="card" data-overview hidden>
       <div class="meta-grid">
-        <div class="meta-item"><span class="meta-label">網址</span><span class="meta-value" data-endpoint></span></div>
+        <div class="meta-item"><span class="meta-label" data-endpoint-label>網址</span><span class="meta-value" data-endpoint></span></div>
         <div class="meta-item"><span class="meta-label">線上版本</span><span class="meta-value mono" data-live></span></div>
         <div class="meta-item"><span class="meta-label">類型</span><span class="meta-value" data-type></span></div>
       </div>
     </section>
     <div data-deploy></div>
+    <div data-runs></div>
     <div data-runtime></div>
     <div data-secrets></div>
     <div data-settings></div>
@@ -66,7 +68,14 @@ async function main() {
     q('[data-desc]').textContent = app.deleting ? '刪除中…' : (app.description || '');
     const endpoint = q('[data-endpoint]');
     endpoint.replaceChildren();
-    if (app.endpoint) {
+    if (app.schedule) {
+      // 排程工作沒有網址，這一格放排程。
+      q('[data-endpoint-label]').textContent = '排程';
+      const s = app.schedule;
+      endpoint.textContent = !s.schedule ? '沒有排程（只能手動觸發）'
+        : s.schedule + '（' + s.timezone + '）' + (s.paused ? '，已暫停'
+          : s.nextRunAt ? '，下一次 ' + formatDateTime(s.nextRunAt) : '');
+    } else if (app.endpoint) {
       const link = el('a', 'mono text-break', app.endpoint);
       link.href = app.endpoint;
       link.target = '_blank';
@@ -90,7 +99,9 @@ async function main() {
   }
   renderOverview(app);
 
+  const job = isJobApp(app.type);
   let deploy;
+  let runs = null;
   let runtime;
   let secrets;
   let settings;
@@ -103,6 +114,7 @@ async function main() {
     }
     renderOverview(app);
     deploy.update({ liveRevision: app.liveRevision ? app.liveRevision.number : null });
+    if (runs) runs.update({ schedule: app.schedule, liveRevision: app.liveRevision ? app.liveRevision.number : null });
     settings.update({ app });
     // 上線成功後 spec 會換成那一版的，「用在」跟著變。
     secrets.refresh();
@@ -113,8 +125,17 @@ async function main() {
     appName: name,
     liveRevision: app.liveRevision ? app.liveRevision.number : null,
     onSettled: refresh,
+    isJob: job,
   });
-  runtime = mountRuntime(q('[data-runtime]'), { appName: name });
+  if (job) {
+    runs = mountRuns(q('[data-runs]'), {
+      appName: name,
+      schedule: app.schedule,
+      liveRevision: app.liveRevision ? app.liveRevision.number : null,
+      onScheduleChanged: (next) => { app = next; renderOverview(app); },
+    });
+  }
+  runtime = mountRuntime(q('[data-runtime]'), { appName: name, logsOnly: job });
   secrets = mountSecrets(q('[data-secrets]'), { appName: name });
   settings = mountSettings(q('[data-settings]'), {
     appName: name,
@@ -122,6 +143,7 @@ async function main() {
     onSaved: (next) => { app = next; secrets.refresh(); },
   });
   parts.push(deploy, runtime, secrets, settings);
+  if (runs) parts.push(runs);
 }
 
 main();

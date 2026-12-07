@@ -34,6 +34,9 @@ celery_app.conf.update(
         "zentra.app.sweep": {"queue": "q.build"},
         "zentra.app.inspect": {"queue": "q.build"},
         "zentra.app.mcp_gates": {"queue": "q.build"},
+        "zentra.app.start_run": {"queue": "q.build"},
+        "zentra.app.sync_schedule": {"queue": "q.build"},
+        "zentra.app.sync_runs": {"queue": "q.build"},
     },
     timezone="UTC",
     enable_utc=True,
@@ -53,6 +56,11 @@ celery_app.conf.update(
             "task": "zentra.app.mcp_gates",
             "schedule": 5.0,
             "options": {"queue": "q.build", "expires": 5},
+        },
+        "sync-application-runs": {
+            "task": "zentra.app.sync_runs",
+            "schedule": 10.0,
+            "options": {"queue": "q.build", "expires": 10},
         },
         "sweep-application-deployments": {
             "task": "zentra.app.sweep",

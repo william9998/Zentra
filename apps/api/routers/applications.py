@@ -23,6 +23,8 @@ from apps.api.schemas import (
     ApplicationLogsResponse,
     ApplicationResponse,
     ApplicationRevisionListResponse,
+    ApplicationRunListResponse,
+    ApplicationRunResponse,
     ApplicationSecretListResponse,
     ApplicationSecretRequest,
     ApplicationSecretResponse,
@@ -36,7 +38,13 @@ from apps.api.schemas import (
 )
 from apps.api.services import applications as service
 from apps.api.services import oci, registries
-from apps.api.tasks import dispatch_app_deploy, dispatch_app_teardown, inspect_app
+from apps.api.tasks import (
+    dispatch_app_deploy,
+    dispatch_app_run,
+    dispatch_app_schedule,
+    dispatch_app_teardown,
+    inspect_app,
+)
 
 #: 等 worker 回報 k3s 實況最多幾秒。
 INSPECT_TIMEOUT_SECONDS = 15
@@ -168,6 +176,83 @@ async def rollback(
         view = (await service.deployment_views(conn, app, [row]))[0]
     if created:
         await asyncio.to_thread(dispatch_app_deploy, str(row.id))
+    return view
+
+
+# ── 排程工作：執行紀錄、立刻跑、重跑、暫停 ─────────────────────────────
+
+
+@router.get("/{app_ref}/runs", response_model=ApplicationRunListResponse)
+async def list_runs(
+    app_ref: str, limit: int = Query(default=50, ge=1, le=100), cursor: str | None = None,
+) -> ApplicationRunListResponse:
+    """排程工作的執行紀錄，新的在前（每個 Application 留最近 100 筆）。log 要看單筆。"""
+    async with db.connection() as conn:
+        app = await service.load(conn, app_ref)
+        rows, next_cursor = await service.list_runs(conn, app, limit=limit, cursor=cursor)
+        items = await service.run_views(conn, app, rows)
+    return ApplicationRunListResponse(items=items, next_cursor=next_cursor)
+
+
+@router.get("/{app_ref}/runs/{run_id}", response_model=ApplicationRunResponse)
+async def get_run(app_ref: str, run_id: str) -> ApplicationRunResponse:
+    """單筆，含 log 最後 64 KB（跑完才有；還在跑時看 `GET …/logs`）。"""
+    async with db.connection() as conn:
+        app = await service.load(conn, app_ref)
+        row = await service.load_run(conn, app, run_id)
+        return (await service.run_views(conn, app, [row], with_log=True))[0]
+
+
+async def _start_run(app_ref: str, request: Request, idempotency_key: str | None,
+                     rerun_of: str | None) -> ApplicationRunResponse:
+    async with db.transaction() as conn:
+        app = await service.load(conn, app_ref, for_update=True)
+        original = await service.load_run(conn, app, rerun_of) if rerun_of is not None else None
+        row, created = await service.create_run(
+            conn, app, rerun_of=original, idempotency_key=idempotency_key,
+            actor=actor(request.scope.get("headers") or [], get_settings().admin_token))
+        view = (await service.run_views(conn, app, [row]))[0]
+    if created:
+        await asyncio.to_thread(dispatch_app_run, str(row.id))
+    return view
+
+
+@router.post("/{app_ref}/runs", status_code=202, response_model=ApplicationRunResponse)
+async def start_run(
+    app_ref: str, request: Request, idempotency_key: str | None = Header(default=None, max_length=128),
+) -> ApplicationRunResponse:
+    """用現在線上的版本立刻跑一次（暫停排程時也可以）。202，用 `GET …/runs/{id}` 看結果。
+    還有一筆在跑、且 `spec.job.concurrency` 不是 `allow` → 409。"""
+    return await _start_run(app_ref, request, idempotency_key, None)
+
+
+@router.post("/{app_ref}/runs/{run_id}/rerun", status_code=202, response_model=ApplicationRunResponse)
+async def rerun(
+    app_ref: str, run_id: str, request: Request,
+    idempotency_key: str | None = Header(default=None, max_length=128),
+) -> ApplicationRunResponse:
+    """把某一筆（跑完的）再跑一次，用的是**現在線上的版本**：修好程式部署後重跑昨晚失敗的那次。"""
+    return await _start_run(app_ref, request, idempotency_key, run_id)
+
+
+@router.post("/{app_ref}/pause", response_model=ApplicationResponse)
+async def pause_schedule(app_ref: str) -> ApplicationResponse:
+    """暫停排程：不再自動觸發（正在跑的不受影響，手動還是可以跑）。冪等。"""
+    return await _set_paused(app_ref, True)
+
+
+@router.post("/{app_ref}/resume", response_model=ApplicationResponse)
+async def resume_schedule(app_ref: str) -> ApplicationResponse:
+    """恢復排程。暫停期間錯過的不會補跑。冪等。"""
+    return await _set_paused(app_ref, False)
+
+
+async def _set_paused(app_ref: str, paused: bool) -> ApplicationResponse:
+    async with db.transaction() as conn:
+        app = await service.load(conn, app_ref, for_update=True)
+        app = await service.set_schedule_paused(conn, app, paused)
+        view = await service.application_view(conn, app)
+    await asyncio.to_thread(dispatch_app_schedule, str(app.id))
     return view
 
 
