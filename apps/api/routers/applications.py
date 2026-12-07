@@ -16,6 +16,7 @@ from apps.api.auth import actor_of, allowed_applications, allowed_projects
 from apps.api.schemas import (
     ApplicationListResponse,
     ApplicationLogsResponse,
+    ApplicationMetricsResponse,
     ApplicationResponse,
     ApplicationRevisionListResponse,
     ApplicationRunListResponse,
@@ -214,6 +215,13 @@ async def delete_secret(app_ref: str, name: str) -> Response:
 async def get_status(app_ref: str) -> ApplicationStatusResponse:
     """k3s 上現在實際在跑什麼：副本數、每個 Pod（哪個版本、就緒沒、重啟幾次、上次為什麼結束）、最近的警告。"""
     return await ops.status(app_ref)
+
+
+@router.get("/{app_ref}/metrics", response_model=ApplicationMetricsResponse)
+async def get_metrics(app_ref: str) -> ApplicationMetricsResponse:
+    """每個 Pod 現在用了多少 CPU / 記憶體，加上最近 1 小時經過入口的請求數、5xx 比例、回應時間 P95
+    （要接監控的 Prometheus，沒接時 `traffic` 是 null、`traffic_unavailable` 說明原因）。"""
+    return await ops.metrics(app_ref)
 
 
 @router.get("/{app_ref}/logs", response_model=ApplicationLogsResponse)

@@ -69,6 +69,10 @@ rules:
 - apiGroups: [""]
   resources: ["serviceaccounts"]
   verbs: ["get", "patch"]
+# 每個 Pod 現在用了多少 CPU / 記憶體（k3s 內建的 metrics-server；GET /v1/applications/{app}/metrics）。
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["pods"]
+  verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

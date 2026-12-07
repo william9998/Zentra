@@ -192,6 +192,7 @@ class K3sAppsDriver:
         self._netguard_image = netguard_image
         self._deny = [ipaddress.IPv4Network(cidr) for cidr in deny_cidrs]
         self.rbac = k8s.RbacAuthorizationV1Api(api_client)
+        self.custom = k8s.CustomObjectsApi(api_client)
 
     def scoped(self, namespace: str) -> "K3sAppsDriver":
         """同一組連線，換一個 namespace（專案）。"""
@@ -1026,7 +1027,7 @@ class K3sAppsDriver:
                 return text[-2000:]
         return ""
 
-    # ── 查看（狀態、log）──────────────────────────────────────────────
+    # ── 查看（狀態、log、用量）────────────────────────────────────────
 
     def status(self, app_name: str) -> dict[str, Any]:
         """k3s 上現在的樣子：副本數、每個 Pod、最近的警告。沒部署過就是空的。"""
@@ -1113,6 +1114,47 @@ class K3sAppsDriver:
             out.append(entry)
         return out
 
+    def usage(self, app_name: str) -> dict[str, Any]:
+        """每個 Pod 的 app 容器現在用了多少 CPU / 記憶體（k3s 內建的 metrics-server，約每 15 秒更新），
+        和它的上限比。剛起來的 Pod 還沒有數字（null）。叢集沒有 metrics-server → `error`。"""
+        pods = self.core.list_namespaced_pod(self.namespace, label_selector=f"{APP_LABEL}={app_name}").items
+        pods.sort(key=lambda p: p.metadata.name)
+        error = None
+        measured: dict[str, dict[str, str]] = {}
+        try:
+            result = self.custom.list_namespaced_custom_object(
+                "metrics.k8s.io", "v1beta1", self.namespace, "pods", label_selector=f"{APP_LABEL}={app_name}")
+            for item in result.get("items", []):
+                for container in item.get("containers", []):
+                    if container.get("name") == APP_CONTAINER:
+                        measured[item["metadata"]["name"]] = container.get("usage") or {}
+        except ApiException as exc:
+            if exc.status not in (404, 503):
+                raise
+            error = "METRICS_UNAVAILABLE"
+        out = []
+        for pod in pods:
+            app = next((c for c in pod.spec.containers if c.name == APP_CONTAINER), None)
+            limits = (app.resources.limits or {}) if app is not None and app.resources else {}
+            cpu_limit = _cpu_millicores(limits["cpu"]) if limits.get("cpu") else None
+            memory_limit = _mebibytes(limits["memory"]) if limits.get("memory") else None
+            used = measured.get(pod.metadata.name)
+            cpu = _cpu_millicores(used["cpu"]) if used and used.get("cpu") else None
+            memory = _mebibytes(used["memory"]) if used and used.get("memory") else None
+            revision = (pod.metadata.annotations or {}).get(REVISION_ANNOTATION)
+            out.append({
+                "pod": pod.metadata.name,
+                "revision": int(revision) if revision and revision.isdigit() else None,
+                "phase": pod.status.phase,
+                "cpu_millicores": None if cpu is None else round(cpu, 1),
+                "memory_mib": None if memory is None else round(memory, 1),
+                "cpu_limit_millicores": cpu_limit,
+                "memory_limit_mib": memory_limit,
+                "cpu_percent": round(100 * cpu / cpu_limit, 1) if cpu is not None and cpu_limit else None,
+                "memory_percent": round(100 * memory / memory_limit, 1) if memory is not None and memory_limit else None,
+            })
+        return {"pods": out, "error": error}
+
     # ── 收掉 ───────────────────────────────────────────────────────────
 
     def teardown(self, app_name: str) -> None:
@@ -1130,6 +1172,27 @@ class K3sAppsDriver:
             self.delete_job(job.metadata.name)
         self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
         self.prune_env_secrets(app_name, keep=set())
+
+
+_CPU_UNITS = {"n": 1e-6, "u": 1e-3, "m": 1.0, "": 1000.0}
+_MEMORY_UNITS = {"": 1 / 2**20, "k": 1e3 / 2**20, "M": 1e6 / 2**20, "G": 1e9 / 2**20,
+                 "Ki": 1 / 1024, "Mi": 1.0, "Gi": 1024.0, "Ti": 1024.0 ** 2}
+
+
+def _cpu_millicores(quantity: str) -> float:
+    """k3s 的 CPU 量：`123456789n` / `250m` / `1.5` → 毫核。"""
+    match = re.fullmatch(r"([0-9.]+)([num]?)", quantity)
+    if not match:
+        raise ValueError(f"unexpected cpu quantity {quantity!r}")
+    return float(match.group(1)) * _CPU_UNITS[match.group(2)]
+
+
+def _mebibytes(quantity: str) -> float:
+    """k3s 的記憶體量：`51904Ki` / `512Mi` / `1G` / 位元組 → MiB。"""
+    match = re.fullmatch(r"([0-9.]+)(Ki|Mi|Gi|Ti|k|M|G)?", quantity)
+    if not match:
+        raise ValueError(f"unexpected memory quantity {quantity!r}")
+    return float(match.group(1)) * _MEMORY_UNITS[match.group(2) or ""]
 
 
 def _condition(pod, kind: str):

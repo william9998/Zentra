@@ -1141,6 +1141,38 @@ export function viewAppSecretUsers(error) {
   return Array.isArray(users) ? users.map(String) : [];
 }
 
+/** 用量（每個副本現在的 CPU / 記憶體）與最近 1 小時的流量。traffic 沒接監控時是 null，trafficUnavailable 說明原因。 */
+export async function getAppMetrics(ref) {
+  const raw = await req(appPath(ref) + '/metrics');
+  const t = raw.traffic;
+  return {
+    pods: (raw.pods || []).map((pod) => ({
+      pod: pod.pod,
+      revision: pod.revision,
+      phase: pod.phase,
+      cpuMillicores: pod.cpu_millicores,
+      memoryMib: pod.memory_mib,
+      cpuLimitMillicores: pod.cpu_limit_millicores,
+      memoryLimitMib: pod.memory_limit_mib,
+      cpuPercent: pod.cpu_percent,
+      memoryPercent: pod.memory_percent,
+    })),
+    usageUnavailable: raw.usage_unavailable,
+    traffic: t ? {
+      windowSeconds: t.window_seconds,
+      requests: t.requests,
+      errors5xx: t.errors_5xx,
+      errorRatio: t.error_ratio,
+      p95Ms: t.p95_ms,
+      points: (t.points || []).map((p) => ({
+        at: toDate(p.at), requestsPerMinute: p.requests_per_minute, errorRatio: p.error_ratio, p95Ms: p.p95_ms,
+      })),
+    } : null,
+    trafficUnavailable: raw.traffic_unavailable,
+    observedAt: toDate(raw.observed_at),
+  };
+}
+
 export async function getAppStatus(ref) {
   const raw = await req(appPath(ref) + '/status');
   return {

@@ -114,6 +114,11 @@ class Settings(BaseSettings):
         default="192.168.5.2/32,10.42.0.0/16,10.43.0.0/16,169.254.0.0/16",
         validation_alias="APPS_EGRESS_DENY_CIDRS")
 
+    # ── 監控（specs/application.md〈用量與流量〉）────────────────────────
+    #: 監控主機的 Prometheus（monitoring/server）。設了才有每個 Application 最近 1 小時的請求數、5xx、回應時間；
+    #: 空 = 不接（/metrics 只回現在的 CPU / 記憶體）。平台不依賴它：連不上只是那一塊顯示不出來。
+    prometheus_url: str = Field(default="", validation_alias="PROMETHEUS_URL")
+
     # SPEC §10：Run 最長 15 分鐘硬上限
     run_timeout_seconds: int = 900
 

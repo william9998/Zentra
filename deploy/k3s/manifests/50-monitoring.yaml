@@ -1,0 +1,325 @@
+# 監控（monitoring/README.md〈k3s 上的 Application〉）：讓監控主機看得到 k3s 裡的 Application。
+#
+# 平台不依賴這裡：全部拿掉，部署與 Console 照常，只是圖表和告警看不到 Application。
+#
+# 1. 數字（監控主機的 Prometheus 來拿，全部經過唯讀的 zentra-metrics-reader 憑證）：
+#    - kubelet :10250 /metrics/cadvisor：每個容器的 CPU / 記憶體（權限 nodes/metrics，只能讀數字）
+#    - kube-state-metrics：Pod 重啟、上次結束原因（OOMKilled）、專案上限的用量（經 API server 轉，只准這一個 Service）
+#    - Traefik :18082：每個 app 的請求數、狀態碼、回應時間（經 API server 轉，只准這一個 Service）
+# 2. log：Alloy 經 API server 讀 zentra-apps* 裡每個 Pod 的 app 容器 log，推到監控主機的 Loki。
+#    Pod 被收掉之後 log 還在 Loki（留 7 天）。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: zentra-monitoring
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.31
+---
+# ── 監控主機用的唯讀憑證 ─────────────────────────────────────────────
+# up.sh 把 token 與 CA 寫到 monitoring/server/k3s/（gitignore），Prometheus 掛進去用。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zentra-metrics-reader
+  namespace: zentra-monitoring
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: zentra-metrics-reader-token
+  namespace: zentra-monitoring
+  annotations:
+    kubernetes.io/service-account.name: zentra-metrics-reader
+type: kubernetes.io/service-account-token
+---
+# 只有 nodes/metrics：kubelet 的 /metrics/*。不給 nodes/proxy（那個能經 kubelet 進容器）。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: zentra-metrics-reader
+rules:
+- apiGroups: [""]
+  resources: ["nodes/metrics"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: zentra-metrics-reader
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: zentra-metrics-reader }
+subjects:
+- { kind: ServiceAccount, name: zentra-metrics-reader, namespace: zentra-monitoring }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zentra-metrics-reader
+  namespace: zentra-monitoring
+rules:
+- apiGroups: [""]
+  resources: ["services/proxy"]
+  resourceNames: ["kube-state-metrics"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zentra-metrics-reader
+  namespace: zentra-monitoring
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: zentra-metrics-reader }
+subjects:
+- { kind: ServiceAccount, name: zentra-metrics-reader, namespace: zentra-monitoring }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zentra-metrics-reader
+  namespace: zentra-ingress
+rules:
+- apiGroups: [""]
+  resources: ["services/proxy"]
+  resourceNames: ["traefik-metrics"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zentra-metrics-reader
+  namespace: zentra-ingress
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: zentra-metrics-reader }
+subjects:
+- { kind: ServiceAccount, name: zentra-metrics-reader, namespace: zentra-monitoring }
+---
+# Traefik 的數字（hostNetwork，chart 的 Service 關掉了）。只給 API server 轉用，不對外。
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik-metrics
+  namespace: zentra-ingress
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: traefik
+    app.kubernetes.io/instance: zentra-traefik-zentra-ingress
+  ports:
+  - { port: 18082, targetPort: 18082, protocol: TCP }   # 不取名：API server 轉址 `services/<名稱>/proxy` 才不用帶 port 名稱，權限也只認這個名稱
+---
+# ── kube-state-metrics：k3s 物件的狀態變成數字 ───────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kube-state-metrics
+  namespace: zentra-monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: zentra-kube-state-metrics
+rules:
+- apiGroups: [""]
+  resources: ["pods", "resourcequotas", "namespaces"]
+  verbs: ["list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: zentra-kube-state-metrics
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: zentra-kube-state-metrics }
+subjects:
+- { kind: ServiceAccount, name: kube-state-metrics, namespace: zentra-monitoring }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kube-state-metrics
+  namespace: zentra-monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: kube-state-metrics }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: kube-state-metrics }
+    spec:
+      serviceAccountName: kube-state-metrics
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+      - name: kube-state-metrics
+        image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.16.0
+        args:
+        - --resources=pods,deployments,jobs,cronjobs,resourcequotas,namespaces
+        # Pod 上的 app 名稱、類型 → kube_pod_labels{label_zentra_io_app=…}，儀表板與告警靠它對到 app。
+        - --metric-labels-allowlist=pods=[zentra.io/app,zentra.io/type,zentra.io/workload]
+        ports:
+        - { name: http-metrics, containerPort: 8080 }
+        readinessProbe:
+          httpGet: { path: /readyz, port: 8081 }
+        resources:
+          limits: { cpu: 200m, memory: 128Mi }
+          requests: { cpu: 20m, memory: 64Mi }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: ["ALL"] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kube-state-metrics
+  namespace: zentra-monitoring
+spec:
+  type: ClusterIP
+  selector: { app.kubernetes.io/name: kube-state-metrics }
+  ports:
+  - { port: 8080, targetPort: http-metrics, protocol: TCP }   # 不取名，理由同 traefik-metrics
+---
+# ── Alloy：Application 的 log 推到監控主機的 Loki ─────────────────────
+# 經 API server 讀 log（pods/log），不掛節點的目錄、不用特權。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alloy
+  namespace: zentra-monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: zentra-alloy
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: zentra-alloy
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: zentra-alloy }
+subjects:
+- { kind: ServiceAccount, name: alloy, namespace: zentra-monitoring }
+---
+# Loki 在哪：開發用 Lima 時，VM 看主機是 host.lima.internal（監控主機的 compose 把 Loki 發布在主機的 :3100）。
+# 正式環境改成監控主機的 IP，再 `kubectl -n zentra-monitoring rollout restart deploy/alloy`。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alloy-target
+  namespace: zentra-monitoring
+data:
+  LOKI_PUSH_URL: http://host.lima.internal:3100/loki/api/v1/push
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alloy-config
+  namespace: zentra-monitoring
+data:
+  config.alloy: |
+    discovery.kubernetes "pods" {
+      role = "pod"
+    }
+
+    // 只收 Application（zentra-apps 與每個專案的 zentra-apps-*）的 app 容器。
+    discovery.relabel "apps" {
+      targets = discovery.kubernetes.pods.targets
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        regex         = "zentra-apps(-.+)?"
+        action        = "keep"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        regex         = "app"
+        action        = "keep"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        regex         = "zentra-apps"
+        replacement   = "default"
+        target_label  = "project"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        regex         = "zentra-apps-(.+)"
+        target_label  = "project"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_label_zentra_io_app"]
+        target_label  = "app"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+    }
+
+    loki.source.kubernetes "apps" {
+      targets    = discovery.relabel.apps.output
+      forward_to = [loki.write.monitor.receiver]
+    }
+
+    loki.write "monitor" {
+      endpoint {
+        url = sys.env("LOKI_PUSH_URL")
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alloy
+  namespace: zentra-monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: alloy }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: alloy }
+    spec:
+      serviceAccountName: alloy
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+      - name: alloy
+        image: docker.io/grafana/alloy:v1.10.2
+        args: ["run", "/etc/alloy/config.alloy", "--storage.path=/tmp/alloy", "--server.http.listen-addr=0.0.0.0:12345"]
+        envFrom:
+        - configMapRef: { name: alloy-target }
+        volumeMounts:
+        - { name: config, mountPath: /etc/alloy }
+        - { name: tmp, mountPath: /tmp }
+        resources:
+          limits: { cpu: 300m, memory: 256Mi }
+          requests: { cpu: 20m, memory: 96Mi }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: ["ALL"] }
+      volumes:
+      - name: config
+        configMap: { name: alloy-config }
+      - name: tmp
+        emptyDir: { sizeLimit: 256Mi }

@@ -36,6 +36,7 @@ zentra logout
 | `zentra apps update APP [--description D] [--spec FILE]` | 改**下一次部署**用的設定，不會自己重新部署；`--spec` 是整份 spec |
 | `zentra apps delete APP [--yes]` | 刪除（k3s 資源、版本、紀錄、機密一起），要打一次名稱確認；沒有終端機（CI）要 `--yes` |
 | `zentra apps status APP` | k3s 上**現在**在跑什麼：每個 Pod 的版本、就緒、重啟次數、上次結束原因、最近警告 |
+| `zentra apps metrics APP` | 每個 Pod **現在**用了多少 CPU / 記憶體（占上限幾 %），加上最近 1 小時經過入口的請求數、5xx 比例、回應時間 P95（平台要接監控才有，沒接時說明原因） |
 | `zentra apps logs APP [--tail N] [--previous] [--since SEC] [--pod P]` | 每個 Pod 最後幾行；`--previous` 看當掉的那個容器 |
 | `zentra apps deployments APP` · `zentra apps revisions APP` | 部署紀錄（含失敗在哪一關）· 可以回滾的版本 |
 | `zentra apps runs APP [RUN_ID]` | 排程工作的執行紀錄；給 `RUN_ID` 看那一筆和它的 log |

@@ -5,6 +5,7 @@ import { ApiError, clientError, getApplication, isJobApp, isWorkerApp } from '..
 import { onLeave } from '../components/app-common.js';
 import { mount as mountDeleteRequests } from '../components/app-delete-requests-card.js';
 import { mount as mountDeploy } from '../components/app-deploy-card.js';
+import { mount as mountMetrics } from '../components/app-metrics-card.js';
 import { mount as mountRuns } from '../components/app-runs-card.js';
 import { mount as mountRuntime } from '../components/app-runtime-card.js';
 import { mount as mountSecrets } from '../components/app-secrets-card.js';
@@ -32,6 +33,7 @@ const PAGE = `
     <div data-deploy></div>
     <div data-runs></div>
     <div data-runtime></div>
+    <div data-metrics></div>
     <div data-secrets></div>
     <div data-settings></div>
   </div>
@@ -142,6 +144,8 @@ async function main() {
     });
   }
   runtime = mountRuntime(q('[data-runtime]'), { appName: name, logsOnly: job });
+  // 排程工作沒有常駐的副本，用量看執行紀錄（OOMKilled 等）。
+  const metrics = job ? null : mountMetrics(q('[data-metrics]'), { appName: name });
   secrets = mountSecrets(q('[data-secrets]'), { appName: name });
   settings = mountSettings(q('[data-settings]'), {
     appName: name,
@@ -154,6 +158,7 @@ async function main() {
     onDecided: (approved) => { if (approved) location.assign('/console/applications'); },
   });
   parts.push(deploy, runtime, secrets, settings, deleteRequest);
+  if (metrics) parts.push(metrics);
   if (runs) parts.push(runs);
 }
 

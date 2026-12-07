@@ -99,7 +99,7 @@ Rules and `ctx` features: [`specs/agent.md`](specs/agent.md).
 | [`docker/`](docker/) | Image build files and registry config |
 | [`examples/`](examples/) | Sample agents; `my-agent` is the starting point |
 | [`test/performance/`](test/performance/) | Locust load tests |
-| [`monitoring/`](monitoring/) | Prometheus + Grafana, deployed separately |
+| [`monitoring/`](monitoring/) | Prometheus + Grafana + Loki, deployed separately; also watches applications on k3s |
 
 ---
 

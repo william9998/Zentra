@@ -38,7 +38,7 @@
 
 | 權限 | 能做 |
 |---|---|
-| `read` | Application 的讀取：清單、單一、狀態、log、部署 / 版本 / 執行紀錄、機密名稱（沒有值）、`GET /v1/deployments/{id}` |
+| `read` | Application 的讀取：清單、單一、狀態、log、用量與流量、部署 / 版本 / 執行紀錄、機密名稱（沒有值）、`GET /v1/deployments/{id}` |
 | `deploy` | `read` 全部，加上部署、回滾、手動執行 / 重跑、暫停 / 恢復排程、改 spec（`PATCH`） |
 | `admin` | 全部，等於管理者 token：建立 / 刪除 Application、機密的值、registry 憑證、刪除申請、專案、Agent、MCP key、發 token、操作紀錄 |
 

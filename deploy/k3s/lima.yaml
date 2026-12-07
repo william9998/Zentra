@@ -15,7 +15,7 @@ mounts: []
 containerd:
   system: false
   user: false
-# 主機上已有別的 k3s VM 占用 6443，這台用 16443。改了這裡，既有的 VM 要關機改設定才生效（up.sh 有處理 18080 這條）。
+# 主機上已有別的 k3s VM 占用 6443，這台用 16443。改了這裡，既有的 VM 要關機改設定才生效（up.sh 會補上缺的轉送）。
 portForwards:
 - guestPort: 16443
   hostIP: 127.0.0.1
@@ -24,6 +24,10 @@ portForwards:
 - guestPort: 18080
   hostIP: 127.0.0.1
   hostPort: 18080
+# kubelet 的數字（監控主機的 Prometheus 讀 /metrics/cadvisor，manifests/50-monitoring.yaml）。只轉到主機的 loopback。
+- guestPort: 10250
+  hostIP: 127.0.0.1
+  hostPort: 10250
 - guestPortRange: [1, 65535]
   ignore: true
 provision:

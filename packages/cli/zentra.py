@@ -504,6 +504,46 @@ def cmd_apps_status(client: Client, args: argparse.Namespace) -> int:
     return 0
 
 
+_UNAVAILABLE = {
+    "NOT_CONFIGURED": "monitoring is not connected (PROMETHEUS_URL)",
+    "UNREACHABLE": "monitoring did not answer",
+    "NO_INGRESS": "no traffic through the ingress for this type / expose",
+    "METRICS_UNAVAILABLE": "the cluster has no metrics-server",
+    "WORKER_TIMEOUT": "the worker did not answer in time",
+}
+
+
+def _num(value: Any, unit: str = "") -> str:
+    return "-" if value is None else f"{value:g}{unit}"
+
+
+def cmd_apps_metrics(client: Client, args: argparse.Namespace) -> int:
+    data = client.request("GET", app_path(args.app, "metrics"))
+    if args.json:
+        print_json(data)
+        return 0
+    if data["pods"]:
+        rows = [[pod["pod"], pod.get("revision"),
+                 f"{_num(pod.get('cpu_millicores'), 'm')} / {_num(pod.get('cpu_limit_millicores'), 'm')}",
+                 _num(pod.get("cpu_percent"), "%"),
+                 f"{_num(pod.get('memory_mib'), 'Mi')} / {_num(pod.get('memory_limit_mib'), 'Mi')}",
+                 _num(pod.get("memory_percent"), "%")] for pod in data["pods"]]
+        table(rows, ["pod", "rev", "cpu", "cpu %", "memory", "memory %"])
+    else:
+        reason = data.get("usage_unavailable")
+        print("no pods" + (f" ({_UNAVAILABLE.get(reason, reason)})" if reason else ""))
+    traffic = data.get("traffic")
+    if traffic is None:
+        reason = data.get("traffic_unavailable")
+        print(f"traffic: {_UNAVAILABLE.get(reason, reason)}")
+        return 0
+    ratio = traffic.get("error_ratio")
+    print(f"last {traffic['window_seconds'] // 60} min through the ingress: {traffic['requests']} requests, "
+          f"{traffic['errors_5xx']} 5xx ({'-' if ratio is None else f'{ratio:.1%}'}), "
+          f"p95 {_num(traffic.get('p95_ms'), ' ms')}")
+    return 0
+
+
 def cmd_apps_logs(client: Client, args: argparse.Namespace) -> int:
     query = {"tail": args.tail, "previous": "true" if args.previous else None,
              "since_seconds": args.since, "pod": args.pod}
@@ -884,6 +924,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = asub.add_parser("status", parents=[common], help="what runs on k3s right now")
     p.add_argument("app")
     p.set_defaults(handler=cmd_apps_status)
+    p = asub.add_parser("metrics", parents=[common],
+                        help="CPU / memory now, and the last hour of requests, 5xx and latency")
+    p.add_argument("app")
+    p.set_defaults(handler=cmd_apps_metrics)
     p = asub.add_parser("logs", parents=[common], help="last log lines of each pod")
     p.add_argument("app")
     p.add_argument("--tail", type=int, default=100, help="lines per pod (max 2000)")

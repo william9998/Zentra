@@ -65,3 +65,68 @@ scrape_configs:
         target_label: instance
       - target_label: __address__
         replacement: blackbox:9115
+
+  # ── k3s 上的 Application（deploy/k3s/manifests/50-monitoring.yaml）────────────
+  # 三個都用唯讀憑證 /etc/k3s/token（只准讀數字），由 deploy/k3s/up.sh 產生到 monitoring/server/k3s/。
+  # 只留 Application 的 namespace（zentra-apps 與每個專案的 zentra-apps-*），其他丟掉，省空間。
+
+  # 每個容器的 CPU / 記憶體（kubelet 內建的 cAdvisor，:10250）
+  - job_name: k3s-cadvisor
+    scheme: https
+    metrics_path: /metrics/cadvisor
+    authorization: { credentials_file: /etc/k3s/token }
+    # kubelet 的憑證是給節點名稱的。正式：server_name 改成節點名（kubectl get nodes）
+    tls_config: { ca_file: /etc/k3s/ca.crt, server_name: lima-zentra-k3s }
+    static_configs:
+      - targets: ["host.docker.internal:10250"]   # 正式：<k3s 節點 IP>:10250（每個節點一行）
+        labels: { server: k3s }
+    metric_relabel_configs:
+      - source_labels: [namespace, container]
+        regex: "zentra-apps(-.+)?;app"
+        action: keep
+      - source_labels: [__name__]
+        regex: "container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_spec_memory_limit_bytes|container_spec_cpu_quota|container_spec_cpu_period|container_oom_events_total"
+        action: keep
+
+  # Pod 重啟、上次結束原因（OOMKilled）、專案上限的用量（kube-state-metrics，經 k3s API 轉）
+  - job_name: k3s-kube-state-metrics
+    scheme: https
+    metrics_path: /api/v1/namespaces/zentra-monitoring/services/kube-state-metrics/proxy/metrics
+    authorization: { credentials_file: /etc/k3s/token }
+    tls_config: { ca_file: /etc/k3s/ca.crt }
+    static_configs:
+      - targets: ["host.docker.internal:16443"]   # 正式：<k3s API 位址>:<port>
+        labels: { server: k3s }
+    metric_relabel_configs:
+      - source_labels: [namespace]
+        regex: "zentra-apps(-.+)?"
+        action: keep
+
+  # 每個 app 的請求數、狀態碼、回應時間（入口 Traefik，經 k3s API 轉）
+  # Traefik 的 service 標籤長這樣：<namespace>-app-<app 名>-80@kubernetes，這裡拆成 project / app 兩個標籤。
+  # （專案名本身含 "-app-" 時會拆錯；平台自己的 /metrics API 不受影響，它用完整的 service 標籤查。）
+  - job_name: k3s-traefik
+    scheme: https
+    metrics_path: /api/v1/namespaces/zentra-ingress/services/traefik-metrics/proxy/metrics
+    authorization: { credentials_file: /etc/k3s/token }
+    tls_config: { ca_file: /etc/k3s/ca.crt }
+    static_configs:
+      - targets: ["host.docker.internal:16443"]   # 正式：<k3s API 位址>:<port>
+        labels: { server: k3s }
+    metric_relabel_configs:
+      - source_labels: [service]
+        regex: "zentra-apps-(.+?)-app-(.+)-80@kubernetes"
+        target_label: project
+        replacement: "$1"
+      - source_labels: [service]
+        regex: "zentra-apps-(.+?)-app-(.+)-80@kubernetes"
+        target_label: app
+        replacement: "$2"
+      - source_labels: [service]
+        regex: "zentra-apps-app-(.+)-80@kubernetes"
+        target_label: project
+        replacement: default
+      - source_labels: [service]
+        regex: "zentra-apps-app-(.+)-80@kubernetes"
+        target_label: app
+        replacement: "$1"

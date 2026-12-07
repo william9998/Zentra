@@ -13,14 +13,15 @@ KEDA_VERSION=2.16.1
 
 if ! limactl list -q | grep -qx "$VM"; then
   limactl create --name "$VM" --tty=false "$HERE/lima.yaml"
-elif ! grep -q "hostPort: 18080" "$HOME/.lima/$VM/lima.yaml"; then
-  # 這台 VM 建立時還沒有 Application 的入口。轉出的 port 只能關機改設定，所以重開一次。
-  # 和 lima.yaml 的 portForwards 保持一致。
-  echo "adding the application ingress port to $VM (restarts the VM once)"
+elif ! grep -q "hostPort: 18080" "$HOME/.lima/$VM/lima.yaml" || ! grep -q "hostPort: 10250" "$HOME/.lima/$VM/lima.yaml"; then
+  # 這台 VM 建立時還沒有 Application 的入口（18080）或監控要的 kubelet（10250）。
+  # 轉出的 port 只能關機改設定，所以重開一次。和 lima.yaml 的 portForwards 保持一致。
+  echo "adding forwarded ports to $VM (restarts the VM once)"
   limactl stop "$VM" >/dev/null 2>&1 || true
   limactl edit "$VM" --tty=false --set '.portForwards = [
     {"guestPort": 16443, "hostIP": "127.0.0.1", "hostPort": 16443},
     {"guestPort": 18080, "hostIP": "127.0.0.1", "hostPort": 18080},
+    {"guestPort": 10250, "hostIP": "127.0.0.1", "hostPort": 10250},
     {"guestPortRange": [1, 65535], "ignore": true}]'
 fi
 limactl start "$VM" >/dev/null 2>&1 || limactl start "$VM"
@@ -75,6 +76,15 @@ contexts:
   context: { cluster: zentra-k3s, user: zentra-worker, namespace: zentra-agents }
 current-context: zentra-worker
 EOF
+
+# 監控主機的 Prometheus 用的唯讀憑證（manifests/50-monitoring.yaml）：只能讀數字。
+# 監控主機在別台時，把這兩個檔案複製到那台的 monitoring/server/k3s/（monitoring/README.md）。
+until [ -n "$(kubectl -n zentra-monitoring get secret zentra-metrics-reader-token -o jsonpath='{.data.token}' 2>/dev/null)" ]; do sleep 1; done
+MON="$HERE/../../monitoring/server/k3s"
+mkdir -p "$MON"
+kubectl -n zentra-monitoring get secret zentra-metrics-reader-token -o jsonpath='{.data.token}' | base64 -d > "$MON/token"
+kubectl -n zentra-monitoring get secret zentra-metrics-reader-token -o jsonpath='{.data.ca\.crt}' | base64 -d > "$MON/ca.crt"
+chmod 644 "$MON/token" "$MON/ca.crt"   # Prometheus 容器以 nobody 讀
 
 echo "k3s ready. admin: export KUBECONFIG=$KUBECONFIG"
 echo "worker kubeconfig: $OUT"

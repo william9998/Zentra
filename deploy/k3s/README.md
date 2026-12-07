@@ -19,10 +19,12 @@ limactl stop zentra-k3s                                            # 關機
 | `manifests/30-apps.yaml` | Application 的 `zentra-apps`（`default` 專案）：Pod Security `restricted`、預設全擋、只准入口連進來、worker 的權限 ClusterRole `zentra-app-manager`（含 MCP 檢查用的 `pods/proxy`、`pods/status`；只用 RoleBinding 綁，每個專案的 namespace 各一份；`specs/application.md`） |
 | `manifests/35-projects.yaml` | 專案：worker 能建 `zentra-apps-*` namespace 並綁 `zentra-app-manager`；兩條准入規則（ValidatingAdmissionPolicy）把它收窄成只能碰 `zentra-apps-*`、一定帶 `restricted`、只能綁給自己（`specs/application.md`〈Project〉） |
 | `manifests/40-ingress.yaml` | Application 的入口：Traefik（hostNetwork，聽 VM 的 `:18080`，轉到主機 `127.0.0.1:18080`） |
+| `manifests/50-monitoring.yaml` | 監控（`monitoring/README.md`〈k3s 上的 Application〉）：kube-state-metrics、Traefik 數字的 Service、把 Application 的 log 推到監控主機 Loki 的 Alloy，以及監控主機用的唯讀憑證 `zentra-metrics-reader`（只有 `nodes/metrics` 與兩個指定 Service 的 `services/proxy`）。平台不依賴它 |
 | `kubeconfig.worker` | `up.sh` 產生，gitignore；worker 用它連 k3s |
+| `../../monitoring/server/k3s/` | `up.sh` 產生，gitignore；監控主機的 Prometheus 讀 k3s 數字用的唯讀 token 與 CA |
 
 Application 不看 `SANDBOX_DRIVER`：Agent 跑 Docker 模式時，Application 照樣部署到這台 k3s，只要 worker 拿得到 kubeconfig ——
-`.env` 設 `ZENTRA_KUBECONFIG_FILE=deploy/k3s/kubeconfig.worker`。舊的 VM 第一次跑新版 `up.sh` 會重開一次（加入 `18080` 轉出）。
+`.env` 設 `ZENTRA_KUBECONFIG_FILE=deploy/k3s/kubeconfig.worker`。舊的 VM 第一次跑新版 `up.sh` 會重開一次（加入 `18080` 與 `10250` 轉出；`10250` 是 kubelet，給監控讀容器用量，只轉到主機的 `127.0.0.1`）。
 加入專案之前建的叢集：重跑 `up.sh`（會刪掉 `zentra-apps` 裡舊的 Role / RoleBinding `zentra-worker`，換成 `zentra-app-manager`）。
 
 ## 網路
