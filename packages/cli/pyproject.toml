@@ -1,0 +1,20 @@
+# zentra CLI：只用標準函式庫，一個檔案（zentra.py）。不依賴 zentra-sdk（那包會帶進 langgraph）。
+#   pipx install ./packages/cli      → zentra 指令
+#   python3 packages/cli/zentra.py   → 不安裝也能跑（CI 可直接複製這個檔案）
+
+[project]
+name = "zentra-cli"
+version = "0.1.0"
+description = "zentra —— 從終端機或 CI 管理 Zentra Application"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+zentra = "zentra:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["zentra"]

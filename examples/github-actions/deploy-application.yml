@@ -1,6 +1,7 @@
 # 範例：每次推到 main，建 image、推到 GHCR、部署成 Zentra Application。
 #
-# 用法：把這個檔案放到你自己 repo 的 .github/workflows/，zentra-deploy.sh 放到 .github/scripts/。
+# 用法：把這個檔案放到你自己 repo 的 .github/workflows/，Zentra 的 packages/cli/zentra.py 複製到 .github/scripts/
+#（一個檔案、只用 Python 標準函式庫，runner 內建的 python3 就能跑）。
 # 在 repo 的 Settings → Secrets and variables → Actions 設定：
 #   secrets.ZENTRA_URL           平台位址，例 https://zentra.example.com（GitHub 的 runner 要連得到）
 #   secrets.ZENTRA_ADMIN_TOKEN   平台的 ZENTRA_ADMIN_TOKEN
@@ -53,10 +54,12 @@ jobs:
           tags: ${{ steps.name.outputs.image }}:${{ github.sha }}
 
       # 用 digest 部署：部署的一定是剛建好的這一個。commit SHA 當 Idempotency-Key：重跑不會重複部署。
+      # zentra deploy 會等到有結果：新版沒通過健康檢查 → 這一步失敗，印出原因與 Pod 的 log，線上留在原本的版本。
+      # 值一律經 env 傳進去，不直接把 ${{ }} 寫進指令（避免內容被當成 shell 執行）。
       - name: Deploy to Zentra
         env:
           ZENTRA_URL: ${{ secrets.ZENTRA_URL }}
-          ZENTRA_ADMIN_TOKEN: ${{ secrets.ZENTRA_ADMIN_TOKEN }}
-        run: |
-          bash .github/scripts/zentra-deploy.sh "${{ vars.ZENTRA_APP }}" \
-            "${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}" "${{ github.sha }}"
+          ZENTRA_TOKEN: ${{ secrets.ZENTRA_ADMIN_TOKEN }}
+          APP: ${{ vars.ZENTRA_APP }}
+          IMAGE: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: python3 .github/scripts/zentra.py deploy "$APP" "$IMAGE" --idempotency-key "$GITHUB_SHA"

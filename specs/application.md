@@ -5,7 +5,7 @@ Agent（`specs/agent.md`）是「平台收請求、容器來拿工作」。Appli
 背景工作（`worker`）一直跑、但不聽 port、沒有網址，例如處理佇列、聊天機器人（見〈背景工作〉）。
 不需要 Zentra SDK，任何語言、任何框架都可以。只跑在 k3s（`deploy/k3s/README.md`），Docker 模式沒有 Application。
 
-範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· `examples/hello-cronjob/`（排程工作）· `examples/hello-worker/`（背景工作）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow + 任何 CI 都能用的 `zentra-deploy.sh`）。
+範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· `examples/hello-cronjob/`（排程工作）· `examples/hello-worker/`（背景工作）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow，用 `zentra` CLI）· 指令工具：`packages/cli/`（見〈CLI 與 CI〉）。
 Console：`/console/applications`（清單、建立、私有 registry）· `/console/applications/{name}`（部署、紀錄與失敗原因、版本與回滾、執行狀況、log、機密、設定、刪除；排程工作另有執行紀錄、立刻跑、重跑、暫停排程）。
 
 程式：REST `apps/api/routers/applications.py` · 邏輯 `apps/api/services/applications.py` · 加密 `apps/api/services/apps_vault.py` · 部署任務 `apps/worker/tasks/applications.py` · k3s 資源 `apps/sandbox/drivers/k3s_apps.py`。
@@ -325,8 +325,24 @@ Application 的回應多一個 `delete_request`：AI 送來、還在等人處理
 | `APPS_ROLLOUT_TIMEOUT_SECONDS` | 300 | 含拉 image |
 | `APPS_EGRESS_DENY_CIDRS` | 見上 | 逗號分隔 |
 
-## CI
+## CLI 與 CI
 
-`examples/github-actions/zentra-deploy.sh <name> <image> [idempotency-key]`：送出部署、每 5 秒查一次，`SUCCEEDED` / `SUPERSEDED` exit 0，`FAILED` exit 1 並印出 stage、訊息與每個 Pod 的最後幾行 log；平台拒絕（image 找不到、token 錯）也 exit 1 並印出平台的錯誤。
-範例 workflow 建 `linux/amd64` + `linux/arm64`、推 GHCR、用 **digest** 部署、commit SHA 當 `Idempotency-Key`。
-實測（2026-12-07，對本機平台）：成功、同 key 重跑拿回同一筆、image 不存在、token 錯、新版當掉五種情況的輸出與 exit code 都對。GitHub 上實際跑過的還沒有（runner 連不到本機平台）。
+`packages/cli/zentra.py`（`zentra` 指令，用法見 `packages/cli/README.md`）：一個檔案、只用 Python 標準函式庫（3.9+），呼叫上面的 REST，不另立規則。
+
+- 認證：管理者 token，來源依序 `ZENTRA_TOKEN` → `ZENTRA_ADMIN_TOKEN` → `zentra login` 存的設定檔（`~/.config/zentra/config.json`，`600`）。
+  設定檔的 token 只送給設定檔裡那個網址；token 不收指令參數。
+- `deploy` / `rollback` 預設每 3 秒查一次直到結束：`SUCCEEDED` / `SUPERSEDED` exit 0；`FAILED` exit 1，印出 stage、訊息、每個 Pod 的狀態與最後幾行 log。
+  `run` 等到執行結束並印出 log，`FAILED` exit 1。平台拒絕（`4xx`）、連不上、等超過 `--timeout` 都 exit 1。`--json` 印原始回應。
+- `apps delete` 直接刪（同 `DELETE`），要打名稱確認，沒有終端機要 `--yes`；`secrets set` 的值從終端機（不顯示）、檔案或 stdin 讀。
+  這兩件事 MCP 做不到（見 `specs/mcp.md`〈管理 Application〉），CLI 拿的是管理者 token。
+- GitHub Actions 裡（`GITHUB_ACTIONS=true`）錯誤行用 `::error::` 開頭。
+
+範例 workflow（`examples/github-actions/`）建 `linux/amd64` + `linux/arm64`、推 GHCR、用 **digest** 跑 `zentra.py deploy`、commit SHA 當 `--idempotency-key`；值經 `env` 傳進指令。
+
+實測（2026-12-07，對本機平台）：
+- 登入：錯的 token 不存；設定檔 `600`、目錄 `700`；換網址不帶設定檔的 token（`401`）。
+- 部署：成功印網址；同 key 重送拿回同一筆；image 不存在 exit 1；worker 新版一直當掉 → exit 1，印 `ROLLOUT` 原因與 Pod log，線上仍是舊版。
+- `--no-wait` 後 `deployment --wait` 接著等；`rollback`（沒有更早版本 `422`、預設回上一個上線版本）。
+- 排程工作：缺機密部署被擋（`details.missing`）→ `secrets set`（stdin、檔案）→ 部署 → `run` 印出 log；`FAILED` 的執行 exit 1；`--rerun`、`pause` / `resume`。
+- 被 spec 引用的機密 `unset` → `409`；`apps delete` 沒終端機又沒 `--yes` 拒絕；`--yes` 刪掉後 k3s 上不留資源。
+- Python 3.9 可執行；`pip install ./packages/cli` 得到 `zentra` 指令。GitHub 上實際跑過的還沒有（runner 連不到本機平台）。
