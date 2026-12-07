@@ -109,6 +109,11 @@ async def console_mcp() -> FileResponse:
     return await _page("mcp.html")
 
 
+@router.get("/console/access")
+async def console_access() -> FileResponse:
+    return await _page("access.html")
+
+
 # 先註冊字面路徑，再註冊帶參數的 —— 讓 /console/runs 不會被 /console/runs/{run_id} 吃掉。
 @router.get("/console/runs")
 async def console_runs() -> FileResponse:

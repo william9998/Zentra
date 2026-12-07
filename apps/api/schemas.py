@@ -6,7 +6,7 @@
 import ipaddress
 import re
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from uuid import UUID
 
@@ -15,7 +15,7 @@ from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from apps.api.enums import (
-    AgentSourceType, AgentVersionStatus, ApplicationType, DeleteRequestStatus, DeploymentStatus, ErrorCode, EventType,
+    AccessTokenRole, AgentSourceType, AgentVersionStatus, ApplicationType, AuditOutcome, DeleteRequestStatus, DeploymentStatus, ErrorCode, EventType,
     JobRunStatus,
     JobRunTrigger,
 )
@@ -1199,3 +1199,67 @@ class ApplicationLogsResponse(BaseModel):
     application_name: str
     pods: list[ApplicationPodLog]
     observed_at: datetime
+
+
+# ---- 限定權限的 token 與操作紀錄（specs/api.md〈認證〉〈操作紀錄〉）----
+
+
+class CreateAccessTokenRequest(StrictRequest):
+    name: str = Field(min_length=1, max_length=128, description="給人看的名字，例如 GitHub Actions：my-api")
+    #: read：只看 Application；deploy：再加部署、回滾、執行、改 spec；admin：全部（等於管理者 token）。
+    role: AccessTokenRole
+    #: 只能碰這幾個 Application（名稱，必須存在）。省略 = 全部。admin 不能限定。
+    applications: list[Annotated[str, Field(pattern=APPLICATION_NAME_PATTERN)]] | None = Field(
+        default=None, min_length=1, max_length=50)
+    #: 幾天後失效。省略 = 不過期。
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+
+
+class AccessTokenResponse(BaseModel):
+    token_id: str
+    name: str
+    role: AccessTokenRole
+    applications: list[str] | None
+    #: 明文的開頭，認 token 用（例 `zt_AbC123`）。
+    token_prefix: str
+    #: active / revoked / expired
+    state: str
+    created_by: str
+    created_at: datetime
+    expires_at: datetime | None
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+
+
+class IssuedAccessTokenResponse(AccessTokenResponse):
+    """建立時的回應，**唯一一次**看得到明文。"""
+
+    token: str
+
+
+class AccessTokenListResponse(BaseModel):
+    items: list[AccessTokenResponse]
+
+
+class AuditEventResponse(BaseModel):
+    event_id: str
+    created_at: datetime
+    #: rest / mcp
+    source: str
+    #: admin-token、console、token:<名稱>、mcp:<key 名稱>、anonymous；認證失敗的是 unknown-*。
+    actor: str
+    access_token_id: str | None
+    mcp_key_id: str | None
+    #: 例 application.deploy；沒有名稱的路由是「方法 路徑」。
+    action: str
+    method: str | None
+    path: str | None
+    application_name: str | None
+    status_code: int | None
+    outcome: AuditOutcome
+    error_code: str | None
+
+
+class AuditEventListResponse(BaseModel):
+    items: list[AuditEventResponse]
+    next_cursor: str | None

@@ -18,22 +18,36 @@
 
 ### 認證
 
-`ZENTRA_ADMIN_TOKEN`（只放在 app 的環境變數）有設時，`/v1` 都要帶管理者憑證，**除了**給下游呼叫 Agent 的路徑：
+`ZENTRA_ADMIN_TOKEN`（只放在 app 的環境變數）有設時，`/v1` 都要帶憑證，**除了**給下游呼叫 Agent 的路徑：
 
-| 不需要管理者憑證 | 用什麼 |
+| 不需要憑證 | 用什麼 |
 |---|---|
 | `POST /v1/agents/{id}/runs`、`POST /v1/agents/{id}/runs:invoke` | Agent 的 `zk_live_…`（見〈下游 API key〉） |
 | `GET /v1/runs/{run_id}`、`GET /v1/runs/{run_id}/events`、`GET /v1/agents/{id}/openapi.json` | 不用 |
 | `/v1/session` | 登入本身 |
 
-帶法二選一：
+三種憑證，都放在 `Authorization: Bearer <…>`（Console 用 cookie）：
 
-- 程式（CI、CLI、外部 AI）：`Authorization: Bearer <ZENTRA_ADMIN_TOKEN>`
-- Console：`POST /v1/session` `{token}` → `200 {auth_required, authenticated}` 並設 HttpOnly、SameSite=Strict 的 cookie `zentra_session`（值是 token 的 HMAC，不是 token 本身；換 token 全部失效，7 天過期）。`GET /v1/session` 查狀態，`DELETE /v1/session` 登出。token 錯 → `401`。
+| 憑證 | 誰用 | 能做什麼 | 稽核欄位 `actor` |
+|---|---|---|---|
+| 管理者 token（`ZENTRA_ADMIN_TOKEN`） | 平台管理者 | 全部 | `admin-token` |
+| Console 登入 | 平台管理者 | 全部。`POST /v1/session` `{token}`（管理者 token）→ `200 {auth_required, authenticated}` 並設 HttpOnly、SameSite=Strict 的 cookie `zentra_session`（值是 token 的 HMAC；換 token 全部失效，7 天過期）。`GET` 查狀態，`DELETE` 登出 | `console` |
+| 限定權限的 token（`zt_…`，見〈Token〉） | CI、腳本、其他人 | 依權限 | `token:<名稱>` |
 
-沒帶或錯 → `401 UNAUTHENTICATED`，Console 收到就導到 `/console/login`。新加的路由預設受保護（`apps/api/auth.py` 是白名單制）。
-**沒設 token = `/v1` 全開**（舊行為，啟動時 log 警告）；主機的 8000 對外可連、或 CI 要從別台呼叫時一定要設。
-現在只有一把 token，沒有使用者、沒有權限分級；部署紀錄的 `actor` 只分得出 `admin-token` / `console`。
+權限（`apps/api/enums.py::AccessTokenRole`；路由對照在 `apps/api/auth.py` 的 `_ROUTES`）：
+
+| 權限 | 能做 |
+|---|---|
+| `read` | Application 的讀取：清單、單一、狀態、log、部署 / 版本 / 執行紀錄、機密名稱（沒有值）、`GET /v1/deployments/{id}` |
+| `deploy` | `read` 全部，加上部署、回滾、手動執行 / 重跑、暫停 / 恢復排程、改 spec（`PATCH`） |
+| `admin` | 全部，等於管理者 token：建立 / 刪除 Application、機密的值、registry 憑證、刪除申請、Agent、MCP key、發 token、操作紀錄 |
+
+- **沒列在 `_ROUTES` 的路由只有 admin 能用**：新加的路由預設受保護，不必每條記得加檢查。
+- token 可以限定 Application（`applications`，名稱）：其他 Application 一律 `403`（UUID 也一樣，訊息只回呼叫端送的字），清單只列得到那幾個。admin 不能限定。
+- 已知限制：`deploy` 能改 spec，所以能改 `egress`（開對外連線）和引用**已存在的**機密名稱；讀不到、也設不了機密的值。
+- 沒帶或錯、token 已撤銷 / 已過期 → `401 UNAUTHENTICATED`（Console 收到就導到 `/console/login`）；權限不夠 → `403 PERMISSION_DENIED`，`details.role`。
+- **沒設管理者 token = `/v1` 全開**（`anonymous`，啟動時 log 警告）；主機對外可連、或 CI 要從別台呼叫時一定要設。帶了 `zt_…` 照樣依它的權限檢查。
+- P2 還沒有使用者帳號（roadmap P3）；Console 只能用管理者 token 登入。
 
 ### 錯誤格式（全平台唯一）
 
@@ -46,7 +60,7 @@
 | code | HTTP | 可重試 | 何時 |
 |---|---|---|---|
 | `UNAUTHENTICATED` | 401 | 否 | token / key 無效、過期、已撤銷 |
-| `PERMISSION_DENIED` | 403 | 否 | 拿 A 的 token / key 打 B |
+| `PERMISSION_DENIED` | 403 | 否 | 拿 A 的 token / key 打 B；限定權限的 token 權限不夠或碰了沒開放的 Application |
 | `NOT_FOUND` | 404 | 否 | |
 | `VALIDATION_ERROR` | 422 | 否 | `details` 指出欄位 |
 | `QUOTA_EXCEEDED` | 429 | 是 | 一次性沙盒滿了 |
@@ -60,7 +74,7 @@
 | `EGRESS_BLOCKED` | 403 | 否 | 對外請求被政策擋，原因在 `details.reason` |
 | `EGRESS_FAILED` | 502 | 是 | 政策放行但打不通 |
 | `USER_CODE_ERROR` | — | 否 | Agent 程式拋例外，或 output 不符合 `output_schema`（`details.stage = "OUTPUT"`） |
-| `DEPLOYMENT_FAILED` | — | 否 | Application 的新版本沒能上線（`details.stage` ∈ `CONFIG` / `APPLY` / `ROLLOUT`，見 [application.md](application.md)） |
+| `DEPLOYMENT_FAILED` | — | 否 | Application 的新版本沒能上線（`details.stage` ∈ `CONFIG` / `IMAGE` / `APPLY` / `ROLLOUT` / `MCP`，見 [application.md](application.md)） |
 | `INTERNAL_ERROR` | 500 | 是 | |
 
 HTTP 是 `—` 的只出現在 Run / 版本的 `error` 物件裡。
@@ -194,6 +208,49 @@ Query：`agent_id` · `api_key_id` · `status` · `trigger` · `created_after` �
 { "key_id": "…", "name": "…", "key": "zmcp_live_…", "key_prefix": "zmcp_live_a1b2",
   "agent_ids": ["…"], "manage_applications": false, "created_at": "…", "last_used_at": null, "revoked_at": null }
 ```
+
+## Token
+
+限定權限的 token（見〈認證〉）。只有 admin 能管。明文只在建立時出現一次，DB 只存 SHA-256；撤銷是軟的（操作紀錄還指得到）。
+
+| Method | Path | 回應 |
+|---|---|---|
+| `POST` | `/v1/access-tokens`，`{name, role, applications?, expires_in_days?}` | `201`，明文 `token` 只出現這次。`applications` 必須都存在（`422`，`details.missing`），admin 不能帶；`expires_in_days` 1–3650，省略 = 不過期 |
+| `GET` | `/v1/access-tokens` | `200`，`{items}`，含已撤銷、已過期 |
+| `DELETE` | `/v1/access-tokens/{token_id}` | `200`，立即失效，重複撤銷冪等 |
+
+```json
+{ "token_id": "…", "name": "GitHub Actions: my-api", "role": "deploy", "applications": ["my-api"],
+  "token": "zt_…", "token_prefix": "zt_AbC123", "state": "active", "created_by": "console",
+  "created_at": "…", "expires_at": null, "last_used_at": null, "revoked_at": null }
+```
+
+`state` ∈ `active` / `revoked` / `expired`。`last_used_at` 最多每 60 秒更新一次。
+
+## 操作紀錄
+
+`GET /v1/audit?application=&actor=&outcome=&source=&limit=50&cursor=`（只有 admin）：新的在前，篩選都是完全相同才算，`limit` ≤ 200。
+
+- **記什麼**：REST 每個修改動作（非 GET，含登入 / 登出、Console、CLI、CI）；被擋下（`401` / `403`）的請求，讀取也記；
+  MCP 管理工具（`specs/mcp.md`〈管理 Application〉）的修改。**只看資料的不記**；沒帶任何憑證的 `401` 不記（掃描器會灌爆）。
+- 回應送出後才寫，寫不進去只記 log，不影響原本的操作。留 90 天（寫入時每小時刪一次更舊的）。
+- `actor`：同〈認證〉；MCP 是 `mcp:<key 名稱>`；認不得的 token 是 `token:<開頭幾個字>…`，錯的管理者 token / cookie 是 `unknown-bearer` / `unknown-cookie`，登入失敗是 `unknown-console`。
+- `action`：Application 與 token 的路由有名字（`application.deploy`、`access_token.create`…，見 `_ROUTES`）；其他是「方法 路徑」（UUID 換成 `{id}`）；MCP 是工具名（`app_deploy`）。
+- `outcome`：`OK`（< 400）· `DENIED`（401 / 403）· `FAILED`（其他錯誤、MCP 工具回錯誤）；`error_code` 是回應的錯誤 code。
+
+```json
+{ "event_id": "…", "created_at": "…", "source": "rest", "actor": "token:GitHub Actions: my-api",
+  "access_token_id": "…", "mcp_key_id": null, "action": "application.deploy",
+  "method": "POST", "path": "/v1/applications/my-api/deployments", "application_name": "my-api",
+  "status_code": 202, "outcome": "OK", "error_code": null }
+```
+
+實測（2026-12-07）：
+- 權限：`read` 部署 / 讀 Agent / 發 token / 存機密 → `403`；限 `hello-api` 的 `deploy` token：清單只有 `hello-api`，用名稱、UUID 讀別的 Application、或不存在的名稱 → `403`，`GET /v1/deployments/{hello-api 的}` → `200`，
+  用 CLI 真的部署成功（部署紀錄 `actor = token:ci hello-api`），刪除 / 建立 → `403`；admin token 讀 Agent → `200`。
+- 撤銷、過期（DB 改時間）→ `401` 並說明原因；`last_used_at` 有更新；admin 帶 `applications`、不存在的 Application → `422`。
+- 紀錄：成功、`403`、`422`、撤銷 / 過期 token 的 `401`（記 token 名稱）都有；MCP 的 `app_update` 成功、`app_pause_schedule` 失敗都記成 `mcp:<key>`；篩選 `source`、`application` + `outcome` 正確。
+- Console「存取」頁：發 token（明文一次）、限定 Application、撤銷、紀錄篩選，瀏覽器實跑沒有錯誤。
 
 ## 用量
 

@@ -42,9 +42,11 @@ INSPECT_TIMEOUT_SECONDS = 15
 # ── 讀 ─────────────────────────────────────────────────────────────────
 
 
-async def list_applications(*, limit: int, cursor: str | None) -> tuple[list[ApplicationResponse], str | None]:
+async def list_applications(*, limit: int, cursor: str | None,
+                            only: list[str] | None = None) -> tuple[list[ApplicationResponse], str | None]:
+    """`only` 有給就只列這幾個名稱（限定了 Application 的 token）。"""
     async with db.connection() as conn:
-        rows, next_cursor = await service.list_applications(conn, limit=limit, cursor=cursor)
+        rows, next_cursor = await service.list_applications(conn, limit=limit, cursor=cursor, only=only)
         return [await service.application_view(conn, row) for row in rows], next_cursor
 
 

@@ -11,17 +11,19 @@ MCP key 開了 `manage_applications` 才有這些工具。流程全部走 `servi
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Awaitable, Literal, TypeVar
+import functools
+from typing import Annotated, Any, Awaitable, Callable, Literal, TypeVar
 
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import Tool
 from mcp.types import ToolAnnotations
 from pydantic import Field, ValidationError
 
+from apps.api.enums import AuditOutcome
 from apps.api.errors import ZentraError
 from apps.api.rows import McpKey
 from apps.api.schemas import CreateApplicationRequest, CreateDeploymentRequest, UpdateApplicationRequest
-from apps.api.services import app_delete_requests
+from apps.api.services import app_delete_requests, audit
 from apps.api.services import application_ops as ops
 
 T = TypeVar("T")
@@ -42,6 +44,30 @@ async def _guard(call: Awaitable[T]) -> T:
     except ValidationError as exc:
         problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()[:5])
         raise ToolError(f"VALIDATION_ERROR: {problems}") from None
+
+
+def _audited(fn: Callable[..., Awaitable[Any]], key: McpKey, actor: str) -> Callable[..., Awaitable[Any]]:
+    """修改類工具：每次呼叫寫一筆操作紀錄（specs/api.md〈操作紀錄〉），成功、失敗都記。
+
+    `functools.wraps` 保留參數簽名，FastMCP 照原本的參數產生 schema。
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        app = kwargs.get("app") or kwargs.get("name")
+        common = {"source": "mcp", "actor": actor, "mcp_key_id": key.id, "action": fn.__name__,
+                  "application_name": app if isinstance(app, str) else None}
+        try:
+            result = await fn(*args, **kwargs)
+        except ToolError as exc:
+            code = str(exc).split(":", 1)[0]
+            await audit.record(**common, outcome=AuditOutcome.FAILED,
+                               error_code=code if code.isupper() else "TOOL_ERROR")
+            raise
+        await audit.record(**common, outcome=AuditOutcome.OK)
+        return result
+
+    return wrapper
 
 
 def _dump(model: Any) -> dict[str, Any]:
@@ -210,7 +236,8 @@ def build_tools(key: McpKey, *, console_url: str) -> list[Tool]:
         (app_request_delete, "Ask a person to delete an application. This does NOT delete anything: a person "
                              "approves or rejects it in the Console; it expires after 24 hours.", _WRITE),
     ]
-    return [Tool.from_function(fn, name=fn.__name__, description=text, annotations=annotations)
+    return [Tool.from_function(fn if annotations is _READ else _audited(fn, key, actor),
+                               name=fn.__name__, description=text, annotations=annotations)
             for fn, text, annotations in specs]
 
 

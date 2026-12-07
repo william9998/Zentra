@@ -1279,3 +1279,9 @@ a.agent-card-hit:focus-visible::after,
   .data-row--apps, .data-row--deploys, .data-row--revisions, .data-row--pods,
   .data-row--registries, .data-row--app-secrets, .data-row--runs { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* 存取頁：操作紀錄。五欄：時間／誰／做了什麼／Application／結果。 */
+.filters--audit { grid-template-columns: repeat(4, minmax(0, 1fr)) auto; margin-bottom: var(--space-3); }
+.data-row--audit {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1fr);
+}

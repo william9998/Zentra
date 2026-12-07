@@ -13,7 +13,10 @@
 2. image 是私有的（GHCR 預設就是）→ Console 的 Applications 頁「私有 registry」存一組 `ghcr.io` 的唯讀帳密（只勾 `read:packages` 的 token）。
 3. GitHub repo 的 Settings → Secrets and variables → Actions：
    - secret `ZENTRA_URL`：平台位址。**GitHub 的 runner 要連得到它**；平台只在你自己的電腦上時，用 self-hosted runner。
-   - secret `ZENTRA_ADMIN_TOKEN`：平台的管理者 token（workflow 把它交給 CLI 的 `ZENTRA_TOKEN`）。
+   - secret `ZENTRA_ADMIN_TOKEN`：**不要放管理者 token**，放一把只能部署這個 Application 的 token：
+     Console 的「存取」頁發（權限選「可以部署」、只勾這個 Application），或 `zentra tokens create "GitHub Actions: my-api" --role deploy --app my-api`。
+     這把 token 外洩，最多被拿去部署 / 回滾這一個 Application，刪不掉、也讀不到機密的值；撤銷後立刻失效。
+     （secret 名稱沿用 `ZENTRA_ADMIN_TOKEN`，workflow 把它交給 CLI 的 `ZENTRA_TOKEN`。）
    - variable `ZENTRA_APP`：Application 名稱。
 
 ## 做了什麼

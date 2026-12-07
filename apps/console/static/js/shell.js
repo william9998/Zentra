@@ -33,6 +33,10 @@ const FRAME = `
         <svg class="icon icon-lg" aria-hidden="true"><use href="/console/static/icons.svg#i-plug"/></svg>
         <span>MCP</span>
       </a>
+      <a class="nav-item" href="/console/access" data-nav="/console/access">
+        <svg class="icon icon-lg" aria-hidden="true"><use href="/console/static/icons.svg#i-shield"/></svg>
+        <span>存取</span>
+      </a>
       <a class="nav-item" href="/console/runs" data-nav="/console/runs">
         <svg class="icon icon-lg" aria-hidden="true"><use href="/console/static/icons.svg#i-activity"/></svg>
         <span>Runs</span>

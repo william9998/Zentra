@@ -109,6 +109,31 @@ class DeleteRequestStatus(StrEnum):
     EXPIRED = "EXPIRED"
 
 
+class AccessTokenRole(StrEnum):
+    """限定權限的 token 能做什麼（specs/api.md〈認證〉）。後面的包含前面的。"""
+
+    #: 只看 Application：清單、狀態、log、部署 / 執行紀錄、機密名稱。
+    READ = "read"
+    #: 再加上部署、回滾、手動執行、暫停 / 恢復排程、改 spec。不能建立 / 刪除 Application、存機密的值。
+    DEPLOY = "deploy"
+    #: 全部，等於管理者 token（含 Agent、MCP key、registry 憑證、發 token）。
+    ADMIN = "admin"
+
+    @property
+    def rank(self) -> int:
+        return ("read", "deploy", "admin").index(self.value)
+
+
+class AuditOutcome(StrEnum):
+    """操作紀錄的結果（specs/api.md〈操作紀錄〉）。"""
+
+    OK = "OK"
+    #: 被認證或權限擋下（401 / 403）。
+    DENIED = "DENIED"
+    #: 平台拒絕或出錯（其他 4xx / 5xx、MCP 工具回錯誤）。
+    FAILED = "FAILED"
+
+
 class DeploymentStatus(StrEnum):
     """一次部署（specs/application.md）。
 

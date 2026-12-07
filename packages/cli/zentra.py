@@ -680,6 +680,58 @@ def cmd_secrets_unset(client: Client, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tokens_list(client: Client, args: argparse.Namespace) -> int:
+    data = client.request("GET", "/access-tokens")
+    if args.json:
+        print_json(data)
+        return 0
+    rows = [[t["token_id"], t["name"], t["role"], ", ".join(t["applications"]) if t["applications"] else "all",
+             t["state"], when(t.get("expires_at")), when(t.get("last_used_at")), t["token_prefix"] + "…"]
+            for t in data["items"]]
+    table(rows, ["id", "name", "role", "applications", "state", "expires", "last used", "token"])
+    return 0
+
+
+def cmd_tokens_create(client: Client, args: argparse.Namespace) -> int:
+    body: dict[str, Any] = {"name": args.name, "role": args.role}
+    if args.app:
+        body["applications"] = args.app
+    if args.expires_days:
+        body["expires_in_days"] = args.expires_days
+    data = client.request("POST", "/access-tokens", body)
+    if args.json:
+        print_json(data)
+        return 0
+    scope = ", ".join(data["applications"]) if data["applications"] else "all applications"
+    info(f"created {data['name']} ({data['role']}, {scope}"
+         + (f", expires {when(data['expires_at'])}" if data.get("expires_at") else ", never expires") + ")")
+    info("This is the only time the token is shown; store it now (e.g. as a CI secret):")
+    print(data["token"])
+    return 0
+
+
+def cmd_tokens_revoke(client: Client, args: argparse.Namespace) -> int:
+    data = client.request("DELETE", f"/access-tokens/{urllib.parse.quote(args.token_id, safe='')}")
+    print_json(data) if args.json else print(f"revoked {data['name']}; it stops working right away")
+    return 0
+
+
+def cmd_audit(client: Client, args: argparse.Namespace) -> int:
+    query = {"limit": args.limit, "application": args.app, "actor": args.actor, "outcome": args.outcome,
+             "source": args.source}
+    data = client.request("GET", "/audit", query=query)
+    if args.json:
+        print_json(data)
+        return 0
+    rows = [[when(e["created_at"]), e["actor"], e["action"], e.get("application_name"), e["outcome"],
+             e.get("error_code") or (e.get("status_code") if e["source"] == "rest" else "")]
+            for e in data["items"]]
+    table(rows, ["time (utc)", "who", "action", "app", "result", "code"])
+    if data.get("next_cursor"):
+        info(f"(more than {args.limit}; use --limit)")
+    return 0
+
+
 # ── 參數 ────────────────────────────────────────────────────────────────
 
 
@@ -793,6 +845,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("app")
     p.add_argument("name")
     p.set_defaults(handler=cmd_secrets_unset)
+
+    tokens = sub.add_parser("tokens", help="access tokens with limited rights (admin only)")
+    tsub = tokens.add_subparsers(dest="tokens_command", metavar="ACTION", required=True)
+    p = tsub.add_parser("list", parents=[common], help="all tokens, with state and last use; never the token")
+    p.set_defaults(handler=cmd_tokens_list)
+    p = tsub.add_parser("create", parents=[common], help="create a token; it is printed once")
+    p.add_argument("name", help="what it is for, e.g. 'GitHub Actions: my-api'")
+    p.add_argument("--role", required=True, choices=("read", "deploy", "admin"),
+                   help="read: look only; deploy: also deploy, roll back, run, change spec; admin: everything")
+    p.add_argument("--app", action="append", metavar="APP",
+                   help="only this application (repeat for more); default all")
+    p.add_argument("--expires-days", type=int, metavar="DAYS", help="default: never expires")
+    p.set_defaults(handler=cmd_tokens_create)
+    p = tsub.add_parser("revoke", parents=[common], help="stop a token from working, right away")
+    p.add_argument("token_id")
+    p.set_defaults(handler=cmd_tokens_revoke)
+
+    p = sub.add_parser("audit", parents=[common], help="who changed what (admin only), newest first, 90 days")
+    p.add_argument("--app", help="only this application")
+    p.add_argument("--actor", help="e.g. admin-token, console, 'token:ci my-api', 'mcp:Claude'")
+    p.add_argument("--outcome", choices=("OK", "DENIED", "FAILED"))
+    p.add_argument("--source", choices=("rest", "mcp"))
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(handler=cmd_audit)
     return parser
 
 

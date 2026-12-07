@@ -279,10 +279,14 @@ def _cursor_clause(cursor: str | None, args: list[Any]) -> str:
 
 
 async def list_applications(
-    conn: asyncpg.Connection, *, limit: int, cursor: str | None,
+    conn: asyncpg.Connection, *, limit: int, cursor: str | None, only: list[str] | None = None,
 ) -> tuple[list[Application], str | None]:
     args: list[Any] = []
-    where = "TRUE" + _cursor_clause(cursor, args)
+    where = "TRUE"
+    if only is not None:
+        args.append(only)
+        where += f" AND name = ANY(${len(args)}::text[])"
+    where += _cursor_clause(cursor, args)
     recs = await conn.fetch(
         f"SELECT {Application.returning()} FROM applications WHERE {where} "
         f"ORDER BY created_at DESC, id DESC LIMIT ${len(args) + 1}", *args, limit + 1)
