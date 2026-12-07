@@ -65,6 +65,30 @@ def endpoint_url(name: str, spec: dict[str, Any]) -> str | None:
     return f"{settings.apps_public_scheme}://{name}.{settings.apps_domain}{suffix}"
 
 
+def internal_url(name: str, app_type: str) -> str | None:
+    """同專案的 app 呼叫它用的網址（Service `app-<名稱>`:80；同一個 namespace 裡短名稱就解析得到）。"""
+    kind = ApplicationType(app_type)
+    return None if kind.is_job or kind.is_worker else f"http://app-{name}"
+
+
+async def check_callers(conn: asyncpg.Connection, project_id: Any, name: str, spec: dict[str, Any]) -> None:
+    """`spec.callers` 只能寫同專案、已經存在的 Application（不能寫自己）。之後被刪掉的名稱留著沒關係：沒有那個 app 就沒有作用。"""
+    wanted = [caller for caller in spec.get("callers") or [] if caller != "*"]
+    if not wanted:
+        return
+    if name in wanted:
+        raise ZentraError(ErrorCode.VALIDATION_ERROR, "an application does not need to list itself in callers",
+                          422, details={"field": "spec.callers"})
+    found = {rec["name"] for rec in await conn.fetch(
+        "SELECT name FROM applications WHERE project_id = $1 AND name = ANY($2::text[])", project_id, wanted)}
+    missing = [caller for caller in wanted if caller not in found]
+    if missing:
+        raise ZentraError(
+            ErrorCode.VALIDATION_ERROR,
+            f"callers must be applications in the same project; not found there: {', '.join(missing)}", 422,
+            details={"field": "spec.callers", "missing": missing})
+
+
 def is_job(app_type: str) -> bool:
     return ApplicationType(app_type).is_job
 
@@ -132,6 +156,8 @@ def spec_dict(spec: ApplicationSpec) -> dict[str, Any]:
     for optional in ("mcp_path", "job", "rollout"):  # 沒設就不放（理由同上；job、rollout 只有特定類型有）
         if stored.get(optional) is None:
             stored.pop(optional, None)
+    if not stored.get("callers"):  # 空的不放：加這個欄位之前存的 spec 雜湊不變
+        stored.pop("callers", None)
     return stored
 
 
@@ -214,6 +240,7 @@ async def application_view(conn: asyncpg.Connection, app: Application) -> Applic
         application_id=str(app.id), name=app.name, project=project, type=app.type, description=app.description,
         spec=app.spec,
         endpoint=endpoint_url(app.name, live.spec) if live is not None else None,
+        internal_url=internal_url(app.name, app.type),
         live_revision=revision_view(live) if live is not None else None,
         latest_deployment=latest, schedule=schedule_view(app, live), deleting=app.deleting_at is not None,
         delete_request=await pending_delete_request_view(conn, app),
@@ -355,6 +382,7 @@ async def create_application(conn: asyncpg.Connection, body: CreateApplicationRe
         raise ZentraError(ErrorCode.VALIDATION_ERROR, f"there is no project named {body.project!r}", 422,
                           details={"field": "project"}) from None
     await projects.check_application_slot(conn, project)
+    await check_callers(conn, project.id, body.name, spec)
     try:
         rec = await conn.fetchrow(
             f"INSERT INTO applications (id, name, type, description, spec, project_id) "
@@ -372,6 +400,8 @@ async def update_application(
     _not_deleting(app)
     description = body.description if "description" in body.model_fields_set else app.description
     spec = check_spec(body.spec, app.type) if body.spec is not None else app.spec
+    if body.spec is not None:
+        await check_callers(conn, app.project_id, app.name, spec)
     rec = await conn.fetchrow(
         f"UPDATE applications SET description = $2, spec = $3, updated_at = now() WHERE id = $1 "
         f"RETURNING {Application.returning()}", app.id, description, spec)
@@ -442,6 +472,8 @@ async def create_deployment(
     # 帶了 spec 只用在這一次；成功上線後 worker 才把它存成 Application 的 spec。
     # 失敗的設定不留下來 —— 否則 CI 之後只帶 image 的部署會一直沿用壞掉的設定（實測踩過）。
     effective = check_spec(spec, app.type) if spec is not None else app.spec
+    if spec is not None:
+        await check_callers(conn, app.project_id, app.name, effective)
 
     await require_secrets(conn, app, effective)
     _, digest = parse_image_ref(image_ref)

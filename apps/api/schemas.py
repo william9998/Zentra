@@ -816,9 +816,9 @@ class EgressAllowRule(StrictRequest):
 #: k3s CronJob 認得的縮寫。
 _CRON_MACROS = {"@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"}
 #: 排程工作的欄位以外、只有服務才用的 spec 欄位（排程工作不能設）。
-SERVICE_ONLY_SPEC_FIELDS = ("port", "health_path", "mcp_path", "replicas", "expose")
+SERVICE_ONLY_SPEC_FIELDS = ("port", "health_path", "mcp_path", "replicas", "expose", "callers")
 #: 背景工作（worker）沒有 port、沒有網址，這些欄位不能設。
-NO_PORT_SPEC_FIELDS = ("port", "health_path", "mcp_path", "expose")
+NO_PORT_SPEC_FIELDS = ("port", "health_path", "mcp_path", "expose", "callers")
 
 
 class JobSpec(StrictRequest):
@@ -887,8 +887,12 @@ class ApplicationSpec(StrictRequest):
     #: 機密：環境變數名 → 這個 Application 的機密名稱，例 `{"DATABASE_URL": "db-url"}`。
     #: 只存名稱；值另外存（`PUT …/secrets/{name}`），部署時才注入，不出現在 spec 與 revision。
     secrets: dict[str, str] = Field(default_factory=dict)
-    #: `public` = 平台給一個對外網址；`none` = 不開網址（只有叢集內部用得到，現在等於沒人連得到）。
+    #: `public` = 平台給一個對外網址；`none` = 不開網址（只有 `callers` 裡的 app 從專案內連得到）。
     expose: Literal["public", "none"] = "public"
+    #: 同專案裡哪些 Application 可以呼叫這個服務（專案內網址 `http://app-<名稱>`）。`["*"]` = 整個專案。
+    #: 空 = 沒有（預設）。只能寫同專案、已經存在的 Application；下次部署才生效（specs/application.md〈專案內互連〉）。
+    callers: list[Annotated[str, Field(pattern=r"^(\*|[a-z]([a-z0-9-]{0,28}[a-z0-9])?)$")]] = Field(
+        default_factory=list, max_length=50)
     #: 允許連出去的網段。空 = 什麼都連不到（含 DNS）。
     egress: list[EgressAllowRule] = Field(default_factory=list, max_length=20)
     #: 排程工作的設定（type = cronjob 才有，省略 = 全用預設）。
@@ -909,6 +913,13 @@ class ApplicationSpec(StrictRequest):
             if len(item) > 4096:
                 raise ValueError(f"environment variable {name!r} is longer than 4096 characters")
         return value
+
+    @field_validator("callers")
+    @classmethod
+    def _callers(cls, value: list[str]) -> list[str]:
+        if "*" in value and len(value) > 1:
+            raise ValueError('"*" already means the whole project; leave it alone in the list')
+        return sorted(set(value))
 
     @field_validator("secrets")
     @classmethod
@@ -1012,6 +1023,8 @@ class ApplicationResponse(BaseModel):
     spec: dict[str, Any]
     #: 對外網址。`expose = none` 或還沒部署成功時是 null。
     endpoint: str | None
+    #: 專案內網址：同專案、列在 `spec.callers` 裡的 Application 用它呼叫。背景工作、排程工作是 null（不能被呼叫）。
+    internal_url: str | None = None
     live_revision: ApplicationRevisionResponse | None
     latest_deployment: DeploymentResponse | None
     #: 排程工作（cronjob）的排程狀況；服務類型是 null。
