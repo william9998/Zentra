@@ -158,6 +158,8 @@ class ErrorCode(StrEnum):
 
     UNAUTHENTICATED = "UNAUTHENTICATED"
     PERMISSION_DENIED = "PERMISSION_DENIED"
+    #: 短時間內試太多次（例：登入密碼錯 5 次，鎖 15 分鐘）。`details.retry_after_seconds`。
+    RATE_LIMITED = "RATE_LIMITED"
     NOT_FOUND = "NOT_FOUND"
     VALIDATION_ERROR = "VALIDATION_ERROR"
     QUOTA_EXCEEDED = "QUOTA_EXCEEDED"

@@ -5,6 +5,8 @@
 - 管理者 token（`ZENTRA_ADMIN_TOKEN`，只放在 app 的環境變數）：`Authorization: Bearer <token>` → `admin-token`。
 - Console：`POST /v1/session` 用管理者 token 換一個 HttpOnly cookie → `console`。cookie 放的是 HMAC，
   外洩換不回 token，換掉 token 所有 cookie 一起失效。
+- 使用者（`services/users.py`）：Console 用 email + 密碼登入，cookie 放伺服器端登入狀態（`zs_…`）→ `user:<email>`。
+  管理者等於管理者 token；其他人照每個專案的 read / deploy，規則同限定權限的 token。權限每個請求重讀。
 - 限定權限的 token（`zt_…`，`services/access_tokens.py`）：`Bearer zt_…` → `token:<名稱>`。
   權限 read / deploy 只碰得到 Application 的路由（`_ROUTES`），admin 等於管理者 token。可限定 Application 名單。
 - 沒設管理者 token：`/v1` 全開（`anonymous`，啟動時 log 警告）。帶了 `zt_…` 照樣檢查，不會因為平台沒設 token 就放大權限。
@@ -35,7 +37,7 @@ from dataclasses import dataclass
 from apps.api import db
 from apps.api.enums import AccessTokenRole, AuditOutcome
 from apps.api.rows import AccessToken
-from apps.api.services import access_tokens, audit
+from apps.api.services import access_tokens, audit, users
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +52,8 @@ _PUBLIC_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"^/v1/runs/[^/]+/events$")),
     ("GET", re.compile(r"^/v1/agents/[^/]+/openapi\.json$")),
     ("*", re.compile(r"^/v1/session$")),
+    # 邀請 / 重設密碼的一次性連結：連結本身就是憑證（放在 body，不進網址與 log）。
+    ("POST", re.compile(r"^/v1/user-links/(check|use)$")),
 )
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -101,6 +105,13 @@ _ROUTES: tuple[tuple[str, re.Pattern[str], AccessTokenRole, str], ...] = tuple(
         ("DELETE", r"/v1/projects/[^/]+", ADMIN, "project.delete"),
         ("POST", r"/v1/session", ADMIN, "console.sign_in"),
         ("DELETE", r"/v1/session", ADMIN, "console.sign_out"),
+        # 自己改密碼：任何登入的人都可以（handler 確認是「人」）。
+        ("POST", r"/v1/session/password", READ, "user.change_password"),
+        ("POST", r"/v1/user-links/use", ADMIN, "user.link.use"),
+        ("POST", r"/v1/user-invites", ADMIN, "user.invite"),
+        ("DELETE", r"/v1/user-invites/[^/]+", ADMIN, "user.invite.revoke"),
+        ("PATCH", r"/v1/users/[^/]+", ADMIN, "user.update"),
+        ("POST", r"/v1/users/[^/]+/reset-link", ADMIN, "user.reset_link"),
     )
 )
 
@@ -174,6 +185,21 @@ class Principal:
     access_token_id: uuid.UUID | None = None
     #: 只能碰這幾個專案裡的 Application；None = 全部。
     projects: frozenset[str] | None = None
+    #: 使用者在每個專案的權限（{專案: read | deploy}）；None = 不是一般使用者（token、管理者）。
+    project_roles: dict[str, AccessTokenRole] | None = None
+    #: 使用者登入時是誰。
+    user_id: uuid.UUID | None = None
+
+
+def user_principal(member: "users.Member") -> Principal:
+    """一個人 → Principal。管理者什麼都能；其他人只看得到有權限的專案，粗略等級取他最高的那個。"""
+    user = member.user
+    actor = f"user:{user.email}"[:64]
+    if user.is_admin:
+        return Principal(actor, ADMIN, user_id=user.id)
+    roles = dict(member.projects)
+    top = DEPLOY if DEPLOY in roles.values() else READ
+    return Principal(actor, top, projects=frozenset(roles), project_roles=roles, user_id=user.id)
 
 
 def principal_of(request) -> Principal | None:
@@ -213,7 +239,7 @@ async def _respond(send, status: int, body: bytes) -> None:
 def _outcome(status: int | None) -> AuditOutcome:
     if status is None or status >= 500:
         return AuditOutcome.FAILED
-    if status in (401, 403):
+    if status in (401, 403, 429):
         return AuditOutcome.DENIED
     return AuditOutcome.FAILED if status >= 400 else AuditOutcome.OK
 
@@ -255,7 +281,8 @@ class AdminAuthMiddleware:
         writes = method not in _READ_METHODS
 
         if is_public(method, path):
-            if path == "/v1/session" and writes:
+            if writes and (path == "/v1/session" or path == "/v1/user-links/use"):
+                # 登入、接受邀請也記：handler 把「是誰」放進 scope["state"]["audit_actor"]。
                 await self._run_audited(scope, receive, send, route, Principal("console", ADMIN), app_name=None)
             else:
                 await self.app(scope, receive, send)
@@ -276,7 +303,10 @@ class AdminAuthMiddleware:
 
         denied, app_name = await self._authorize(principal, route)
         if denied:
-            await _respond(send, 403, _error_body("PERMISSION_DENIED", denied, {"role": principal.role.value}))
+            details = {"role": principal.role.value}
+            if principal.project_roles is not None:
+                details["projects"] = {name: role.value for name, role in sorted(principal.project_roles.items())}
+            await _respond(send, 403, _error_body("PERMISSION_DENIED", denied, details))
             await audit.record(source="rest", actor=principal.actor, access_token_id=principal.access_token_id,
                                action=route.action, outcome=AuditOutcome.DENIED, method=method, path=path,
                                application_name=app_name, status_code=403, error_code="PERMISSION_DENIED")
@@ -310,11 +340,17 @@ class AdminAuthMiddleware:
                 actor=f"token:{row.name}", role=AccessTokenRole(row.role), access_token_id=row.id,
                 applications=frozenset(row.applications) if row.applications is not None else None,
                 projects=frozenset(row.projects) if row.projects is not None else None), "", None
+        cookie = _cookie(headers, SESSION_COOKIE)
+        if cookie and users.looks_like_session(cookie):
+            async with db.connection() as conn:
+                member = await users.resolve_session(conn, cookie)
+            if member is None:
+                return None, "your sign-in has expired or was ended; sign in again", None
+            return user_principal(member), "", None
         if not self.admin_token:
             return Principal("anonymous", ADMIN), "", None
         if presented and hmac.compare_digest(presented.encode(), self.admin_token.encode()):
             return Principal("admin-token", ADMIN), "", None
-        cookie = _cookie(headers, SESSION_COOKIE)
         if cookie and hmac.compare_digest(cookie.encode(), session_value(self.admin_token).encode()):
             return Principal("console", ADMIN), "", None
         return None, ("this endpoint needs a token: send Authorization: Bearer <token> "
@@ -325,10 +361,15 @@ class AdminAuthMiddleware:
         app_name = route.app_ref
         if principal.role is ADMIN:
             return None, app_name
+        who = "you" if principal.user_id is not None else "this token"
         if route.level is ADMIN:
+            if principal.user_id is not None:
+                return "only an admin can do this", app_name
             return (f"this needs an admin token; this token can only "
                     f"{'read' if principal.role is READ else 'read and deploy'} applications"), app_name
         if principal.role.rank < route.level.rank:
+            if principal.user_id is not None:
+                return "you can only read; this action needs the deploy role in the project", app_name
             return "this token can only read; this action needs a deploy token", app_name
         unscoped = principal.applications is None and principal.projects is None
         if unscoped or (route.app_ref is None and route.deployment_id is None):
@@ -337,9 +378,13 @@ class AdminAuthMiddleware:
         if principal.applications is not None and app_name in principal.applications:
             return None, app_name
         if principal.projects is not None and project is not None and project in principal.projects:
+            # 使用者在不同專案的權限可能不同：以這個 Application 所在專案的為準。
+            role = (principal.project_roles or {}).get(project)
+            if principal.project_roles is not None and role is not None and role.rank < route.level.rank:
+                return f"you can only read in project {project}; this action needs the deploy role", app_name
             return None, app_name
         # 只回呼叫端自己送來的字（UUID 就回 UUID），不透露它對應到哪個 Application。
-        return f"this token cannot access {route.app_ref or route.deployment_id}", app_name or route.app_ref
+        return f"{who} cannot access {route.app_ref or route.deployment_id}", app_name or route.app_ref
 
     @staticmethod
     async def _application_of(route: Route) -> tuple[str | None, str | None]:
@@ -381,8 +426,13 @@ class AdminAuthMiddleware:
         finally:
             error_code, body_app = _from_body(bytes(body), status, route.action)
             actor = principal.actor
-            if route.action == "console.sign_in" and status is not None and status >= 400:
+            claimed = (scope.get("state") or {}).get("audit_actor")
+            if claimed:
+                actor = claimed
+            elif route.action == "console.sign_in" and status is not None and status >= 400:
                 actor = "unknown-console"
+            elif route.action == "user.link.use":
+                actor = "unknown-link"
             await audit.record(
                 source="rest", actor=actor, access_token_id=principal.access_token_id, action=route.action,
                 outcome=_outcome(status), method=scope.get("method"), path=scope.get("path"),

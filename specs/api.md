@@ -25,13 +25,15 @@
 | `POST /v1/agents/{id}/runs`、`POST /v1/agents/{id}/runs:invoke` | Agent 的 `zk_live_…`（見〈下游 API key〉） |
 | `GET /v1/runs/{run_id}`、`GET /v1/runs/{run_id}/events`、`GET /v1/agents/{id}/openapi.json` | 不用 |
 | `/v1/session` | 登入本身 |
+| `POST /v1/user-links/check`、`POST /v1/user-links/use` | 邀請 / 重設密碼的一次性連結本身（見〈使用者〉） |
 
-三種憑證，都放在 `Authorization: Bearer <…>`（Console 用 cookie）：
+四種憑證，都放在 `Authorization: Bearer <…>`（Console 用 cookie）：
 
 | 憑證 | 誰用 | 能做什麼 | 稽核欄位 `actor` |
 |---|---|---|---|
 | 管理者 token（`ZENTRA_ADMIN_TOKEN`） | 平台管理者 | 全部 | `admin-token` |
-| Console 登入 | 平台管理者 | 全部。`POST /v1/session` `{token}`（管理者 token）→ `200 {auth_required, authenticated}` 並設 HttpOnly、SameSite=Strict 的 cookie `zentra_session`（值是 token 的 HMAC；換 token 全部失效，7 天過期）。`GET` 查狀態，`DELETE` 登出 | `console` |
+| 使用者（Console，email + 密碼，見〈使用者〉） | 人 | 管理者 = 全部；其他人照每個專案的 `read` / `deploy` | `user:<email>` |
+| Console 用管理者 token 登入 | 平台管理者（備用入口：第一次安裝、所有管理者都進不去時） | 全部。`POST /v1/session` `{token}` → 設 cookie（值是 token 的 HMAC；換 token 全部失效，7 天過期） | `console` |
 | 限定權限的 token（`zt_…`，見〈Token〉） | CI、腳本、其他人 | 依權限 | `token:<名稱>` |
 
 權限（`apps/api/enums.py::AccessTokenRole`；路由對照在 `apps/api/auth.py` 的 `_ROUTES`）：
@@ -45,9 +47,9 @@
 - **沒列在 `_ROUTES` 的路由只有 admin 能用**：新加的路由預設受保護，不必每條記得加檢查。
 - token 可以限定 Application（`applications`，名稱）**或**專案（`projects`，名稱；含之後在那些專案新建的 Application），二選一：其他 Application 一律 `403`（UUID 也一樣，訊息只回呼叫端送的字），清單只列得到那些。admin 不能限定。專案見 `specs/application.md`〈Project〉。
 - 已知限制：`deploy` 能改 spec，所以能改 `egress`（開對外連線）和引用**已存在的**機密名稱；讀不到、也設不了機密的值。
-- 沒帶或錯、token 已撤銷 / 已過期 → `401 UNAUTHENTICATED`（Console 收到就導到 `/console/login`）；權限不夠 → `403 PERMISSION_DENIED`，`details.role`。
+- 使用者的權限是**每個專案各自的** `read` / `deploy`（同上表），看的是 Application 所在的專案；沒被加進的專案完全看不到。管理者帳號等於 `admin`。權限每個請求重讀，改了下一個請求就生效。
+- 沒帶或錯、token 已撤銷 / 已過期、登入過期或帳號被停用 → `401 UNAUTHENTICATED`（Console 收到就導到 `/console/login`）；權限不夠 → `403 PERMISSION_DENIED`，`details.role`（使用者另帶 `details.projects`）。
 - **沒設管理者 token = `/v1` 全開**（`anonymous`，啟動時 log 警告）；主機對外可連、或 CI 要從別台呼叫時一定要設。帶了 `zt_…` 照樣依它的權限檢查。
-- P2 還沒有使用者帳號（roadmap P3）；Console 只能用管理者 token 登入。
 
 ### 錯誤格式（全平台唯一）
 
@@ -60,7 +62,8 @@
 | code | HTTP | 可重試 | 何時 |
 |---|---|---|---|
 | `UNAUTHENTICATED` | 401 | 否 | token / key 無效、過期、已撤銷 |
-| `PERMISSION_DENIED` | 403 | 否 | 拿 A 的 token / key 打 B；限定權限的 token 權限不夠或碰了沒開放的 Application |
+| `PERMISSION_DENIED` | 403 | 否 | 拿 A 的 token / key 打 B；限定權限的 token 或使用者權限不夠、碰了沒開放的 Application |
+| `RATE_LIMITED` | 429 | 是 | 短時間試太多次：同一個 email 登入密碼錯 5 次，鎖 15 分鐘。`details.retry_after_seconds` |
 | `NOT_FOUND` | 404 | 否 | |
 | `VALIDATION_ERROR` | 422 | 否 | `details` 指出欄位 |
 | `QUOTA_EXCEEDED` | 429 | 是 | 一次性沙盒滿了 |
@@ -227,6 +230,35 @@ Query：`agent_id` · `api_key_id` · `status` · `trigger` · `created_after` �
 ```
 
 `state` ∈ `active` / `revoked` / `expired`。`last_used_at` 最多每 60 秒更新一次。
+
+## 使用者
+
+Console 的人（`apps/api/services/users.py`，表見 [db.md](db.md)）。只有一個組織，人用專案分組；**邀請制，不開放自己註冊**；平台不寄信。
+
+- **權限**：平台管理者（`is_admin`，全部）或每個專案 `read` / `deploy`（規則同〈認證〉的權限表）。建立 / 刪除 Application、機密的值、registry 憑證、專案、Agent、MCP key、token、使用者 —— 只有管理者。
+- **邀請**：管理者產生一次性連結（7 天、用一次），自己傳給對方；對方設名字和密碼（至少 10 字）帳號才建立，並直接登入。同一個 email 只有最新那條有效。
+- **忘記密碼**：管理者產生「重設密碼」連結（同一套，7 天、用一次）；用了之後他其他地方的登入全部登出，打錯密碼的鎖一起解掉。
+- **登入**：`POST /v1/session` `{email, password}` → 設 HttpOnly、SameSite=Strict 的 cookie `zentra_session`（伺服器端登入狀態，7 天）。email 不分大小寫。錯了一律 `401 "the email or password is wrong"`（不透露有沒有這個人）；同一個 email 錯 5 次 → `429 RATE_LIMITED`，15 分鐘。
+- **立即生效**：停用 → 他的登入全部刪掉，下一個請求 `401`；改權限 → 下一個請求就照新的；自己改密碼 → 其他瀏覽器登出、這個保留。
+- 自己不能停用自己、不能拿掉自己的管理者。
+- 密碼只存 scrypt 結果；連結、登入狀態只存 SHA-256，明文只在產生時出現一次。連結的 token 放在網址 `#` 後面（`/console/link#zl_…`），不會送到伺服器、不進存取紀錄；公開端點把它放在 body。
+
+| Method | Path | 誰 | 回應 |
+|---|---|---|---|
+| `GET` | `/v1/session` | 任何人 | `{auth_required, authenticated, access, user}`；`access` ∈ `admin` / `user` / `none`；`user` = `{user_id, email, name, is_admin, projects: [{project, role}]}`，用管理者 token 登入是 `null` |
+| `POST` | `/v1/session`，`{email, password}` 或 `{token}` | 任何人 | 同上並設 cookie |
+| `DELETE` | `/v1/session` | 任何人 | `204`，伺服器端登入狀態一起刪 |
+| `POST` | `/v1/session/password`，`{current_password, new_password}` | 用 email 登入的人 | `204`；舊密碼錯 → `422` |
+| `POST` | `/v1/user-invites`，`{email, is_admin?, projects?: [{project, role}]}` | 管理者 | `201 {invite_id, kind: "invite", email, expires_at, url}`，`url` 只出現這次。已經有帳號 → `409`；管理者不能帶 projects、專案要存在（`422`） |
+| `GET` | `/v1/user-invites` | 管理者 | `{items}`：還沒用的，和 30 天內用過 / 作廢 / 過期的；`state` ∈ `pending` / `used` / `revoked` / `expired` |
+| `DELETE` | `/v1/user-invites/{invite_id}` | 管理者 | `200`，作廢；用過的不變 |
+| `GET` | `/v1/users` | 管理者 | `{items}`：`{user_id, email, name, is_admin, projects, state: active / disabled, created_by, created_at, last_login_at, disabled_at}` |
+| `PATCH` | `/v1/users/{user_id}`，`{name?, is_admin?, disabled?, projects?}` | 管理者 | `200`；`projects` 整份取代 |
+| `POST` | `/v1/users/{user_id}/reset-link` | 管理者 | `201`，同邀請的回應（`kind: "reset"`、`invite_id: null`）；停用的帳號 → `422` |
+| `POST` | `/v1/user-links/check`，`{token}` | 公開 | `{kind, email, is_admin, projects, expires_at}`；不能用（用過、作廢、過期、不認得）一律 `404` |
+| `POST` | `/v1/user-links/use`，`{token, name?, password}` | 公開 | 同 `GET /v1/session` 並設 cookie（邀請要 `name`） |
+
+操作紀錄：登入（含失敗、被鎖）、登出、改密碼、邀請、作廢、改權限、停用、產生重設連結、用連結，`actor` 是 `user:<email>`（用管理者 token 登入的是 `console`）。
 
 ## 操作紀錄
 

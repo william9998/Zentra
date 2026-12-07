@@ -10,7 +10,7 @@ from apps.api.errors import ZentraError, internal_error_handler, validation_erro
 from apps.api.auth import AdminAuthMiddleware
 from apps.api.routers import (
     access_tokens, agents, app_delete_requests, audit, applications, internal, mcp_keys, projects, registries, runs,
-    session,
+    session, users,
 )
 from apps.api.services import work
 from apps.api.mcp import mount_mcp
@@ -61,6 +61,9 @@ app.include_router(audit.router)
 app.include_router(projects.router)
 app.include_router(registries.router)
 app.include_router(session.router)
+app.include_router(users.users_router)
+app.include_router(users.invites_router)
+app.include_router(users.links_router)
 app.include_router(internal.router)
 # Console（ADR-0006）：UI 路由，include_in_schema=False，不進 OpenAPI。
 mount_console(app)
