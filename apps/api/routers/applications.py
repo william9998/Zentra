@@ -12,7 +12,7 @@ CI 的典型呼叫：
 from fastapi import APIRouter, Header, Query, Request, Response
 
 from apps.api import db
-from apps.api.auth import actor_of, allowed_applications
+from apps.api.auth import actor_of, allowed_applications, allowed_projects
 from apps.api.schemas import (
     ApplicationListResponse,
     ApplicationLogsResponse,
@@ -51,10 +51,15 @@ async def create_application(body: CreateApplicationRequest) -> ApplicationRespo
 @router.get("", response_model=ApplicationListResponse)
 async def list_applications(
     request: Request, limit: int = Query(default=50, ge=1, le=100), cursor: str | None = None,
+    project: str | None = Query(default=None, max_length=30),
 ) -> ApplicationListResponse:
-    """限定了 Application 的 token 只看得到那幾個。"""
+    """`project` 篩選專案。限定了 Application / 專案的 token 只看得到那些。"""
+    projects = [project] if project else None
+    scope = allowed_projects(request)
+    if scope is not None:
+        projects = scope if projects is None else [name for name in projects if name in scope]
     items, next_cursor = await ops.list_applications(limit=limit, cursor=cursor,
-                                                     only=allowed_applications(request))
+                                                     only=allowed_applications(request), projects=projects)
     return ApplicationListResponse(items=items, next_cursor=next_cursor)
 
 

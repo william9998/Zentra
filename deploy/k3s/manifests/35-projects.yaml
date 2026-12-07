@@ -1,0 +1,103 @@
+# Project（specs/application.md〈Project〉）：每個專案一個 namespace `zentra-apps-<名稱>`，由 worker 建。
+# worker 建 namespace 的同時要綁權限，所以它拿得到「建 namespace」與「綁 zentra-app-manager」——
+# 這兩件事不加限制就太大了，下面兩條准入規則把它收窄：
+#   - namespace：只能碰 `zentra-apps-` 開頭的，而且一定帶 Pod Security restricted；
+#   - RoleBinding：只能建在 `zentra-apps-*`，只能綁 zentra-app-manager、只能給 worker 自己。
+# 所以 worker 被拿走也開不出別的 namespace、也不能把權限給別人或綁到平台的 namespace。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: zentra-project-provisioner
+rules:
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "list", "create", "patch", "delete"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["rolebindings"]
+  verbs: ["get", "create", "delete"]
+# 綁 RoleBinding 時 k3s 要求「自己有這些權限」或「有 bind」。只准 bind 這一個 ClusterRole。
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["clusterroles"]
+  verbs: ["bind"]
+  resourceNames: ["zentra-app-manager"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: zentra-project-provisioner
+subjects:
+- kind: ServiceAccount
+  name: zentra-worker
+  namespace: zentra-agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: zentra-project-provisioner
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: zentra-worker-namespaces
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      resources: ["namespaces"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+  matchConditions:
+  - name: is-worker
+    expression: request.userInfo.username == "system:serviceaccount:zentra-agents:zentra-worker"
+  variables:
+  - name: ns
+    expression: 'request.operation == "DELETE" ? oldObject : object'
+  validations:
+  - expression: variables.ns.metadata.name.startsWith("zentra-apps-")
+    message: the platform worker may only manage namespaces named zentra-apps-*
+  - expression: >-
+      request.operation == "DELETE" ||
+      (has(object.metadata.labels) &&
+       object.metadata.labels[?"pod-security.kubernetes.io/enforce"].orValue("") == "restricted")
+    message: project namespaces must enforce Pod Security restricted
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: zentra-worker-namespaces
+spec:
+  policyName: zentra-worker-namespaces
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: zentra-worker-rolebindings
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["rbac.authorization.k8s.io"]
+      apiVersions: ["v1"]
+      resources: ["rolebindings"]
+      operations: ["CREATE", "UPDATE"]
+  matchConditions:
+  - name: is-worker
+    expression: request.userInfo.username == "system:serviceaccount:zentra-agents:zentra-worker"
+  validations:
+  - expression: request.namespace.startsWith("zentra-apps-")
+    message: the platform worker may only bind roles in zentra-apps-* namespaces
+  - expression: object.roleRef.kind == "ClusterRole" && object.roleRef.name == "zentra-app-manager"
+    message: the platform worker may only bind zentra-app-manager
+  - expression: >-
+      object.subjects.all(s, s.kind == "ServiceAccount" && s.name == "zentra-worker" &&
+      s.namespace == "zentra-agents")
+    message: the platform worker may only bind zentra-app-manager to itself
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: zentra-worker-rolebindings
+spec:
+  policyName: zentra-worker-rolebindings
+  validationActions: ["Deny"]

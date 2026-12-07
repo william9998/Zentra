@@ -379,7 +379,7 @@ def cmd_logout(args: argparse.Namespace) -> int:
 
 
 def cmd_apps_list(client: Client, args: argparse.Namespace) -> int:
-    data = client.request("GET", "/applications", query={"limit": args.limit})
+    data = client.request("GET", "/applications", query={"limit": args.limit, "project": args.project})
     if args.json:
         print_json(data)
         return 0
@@ -388,8 +388,9 @@ def cmd_apps_list(client: Client, args: argparse.Namespace) -> int:
         latest = app.get("latest_deployment") or {}
         live = app.get("live_revision") or {}
         where = app.get("endpoint") or ("(deleting)" if app.get("deleting") else "-")
-        rows.append([app["name"], app["type"], live.get("revision"), latest.get("status"), where])
-    table(rows, ["name", "type", "live", "last deploy", "url"])
+        rows.append([app["name"], app["type"], app.get("project", "default"), live.get("revision"),
+                     latest.get("status"), where])
+    table(rows, ["name", "type", "project", "live", "last deploy", "url"])
     if data.get("next_cursor"):
         info(f"(more than {args.limit}; use --limit)")
     return 0
@@ -403,6 +404,7 @@ def cmd_apps_get(client: Client, args: argparse.Namespace) -> int:
     live = app.get("live_revision")
     latest = app.get("latest_deployment")
     print(f"name:        {app['name']} ({app['type']})")
+    print(f"project:     {app.get('project', 'default')}")
     if app.get("description"):
         print(f"description: {app['description']}")
     print(f"url:         {app.get('endpoint') or '-'}")
@@ -429,6 +431,8 @@ def cmd_apps_get(client: Client, args: argparse.Namespace) -> int:
 
 def cmd_apps_create(client: Client, args: argparse.Namespace) -> int:
     body: dict[str, Any] = {"name": args.name, "type": args.type}
+    if args.project:
+        body["project"] = args.project
     if args.description is not None:
         body["description"] = args.description
     spec = read_spec(args.spec)
@@ -438,7 +442,7 @@ def cmd_apps_create(client: Client, args: argparse.Namespace) -> int:
     if args.json:
         print_json(app)
     else:
-        print(f"created {app['name']} ({app['type']}); deploy it with: zentra deploy {app['name']} <image>")
+        print(f"created {app['name']} ({app['type']}, project {app.get('project', 'default')}); deploy it with: zentra deploy {app['name']} <image>")
     return 0
 
 
@@ -685,24 +689,35 @@ def cmd_tokens_list(client: Client, args: argparse.Namespace) -> int:
     if args.json:
         print_json(data)
         return 0
-    rows = [[t["token_id"], t["name"], t["role"], ", ".join(t["applications"]) if t["applications"] else "all",
+    rows = [[t["token_id"], t["name"], t["role"], _token_scope(t),
              t["state"], when(t.get("expires_at")), when(t.get("last_used_at")), t["token_prefix"] + "…"]
             for t in data["items"]]
-    table(rows, ["id", "name", "role", "applications", "state", "expires", "last used", "token"])
+    table(rows, ["id", "name", "role", "can touch", "state", "expires", "last used", "token"])
     return 0
+
+
+def _token_scope(token: dict[str, Any]) -> str:
+    if token.get("projects"):
+        return "projects " + ", ".join(token["projects"])
+    if token.get("applications"):
+        return ", ".join(token["applications"])
+    return "all"
 
 
 def cmd_tokens_create(client: Client, args: argparse.Namespace) -> int:
     body: dict[str, Any] = {"name": args.name, "role": args.role}
     if args.app:
         body["applications"] = args.app
+    if args.project:
+        body["projects"] = args.project
     if args.expires_days:
         body["expires_in_days"] = args.expires_days
     data = client.request("POST", "/access-tokens", body)
     if args.json:
         print_json(data)
         return 0
-    scope = ", ".join(data["applications"]) if data["applications"] else "all applications"
+    scope = _token_scope(data)
+    scope = "all applications" if scope == "all" else scope
     info(f"created {data['name']} ({data['role']}, {scope}"
          + (f", expires {when(data['expires_at'])}" if data.get("expires_at") else ", never expires") + ")")
     info("This is the only time the token is shown; store it now (e.g. as a CI secret):")
@@ -713,6 +728,89 @@ def cmd_tokens_create(client: Client, args: argparse.Namespace) -> int:
 def cmd_tokens_revoke(client: Client, args: argparse.Namespace) -> int:
     data = client.request("DELETE", f"/access-tokens/{urllib.parse.quote(args.token_id, safe='')}")
     print_json(data) if args.json else print(f"revoked {data['name']}; it stops working right away")
+    return 0
+
+
+def _quota(args: argparse.Namespace) -> dict[str, Any] | None:
+    """--cpu / --memory / --max-apps；`none` = 不限。都沒給 = None（建立時用預設、修改時不動）。"""
+    given = {"cpu": args.cpu, "memory": args.memory, "applications": args.max_apps}
+    if all(value is None for value in given.values()):
+        return None
+    return {key: (None if value == "none" else (int(value) if key == "applications" else value))
+            for key, value in given.items() if value is not None}
+
+
+def _show_project(project: dict[str, Any]) -> None:
+    quota, usage = project["quota"], project["usage"]
+    limit = lambda value: "unlimited" if value is None else value  # noqa: E731
+    print(f"name:         {project['name']}")
+    if project.get("description"):
+        print(f"description:  {project['description']}")
+    print(f"namespace:    {project['namespace']}")
+    print(f"cpu:          {usage['cpu']} of {limit(quota['cpu'])}")
+    print(f"memory:       {usage['memory']} of {limit(quota['memory'])}")
+    print(f"applications: {usage['applications']} of {limit(quota['applications'])}")
+
+
+def cmd_projects_list(client: Client, args: argparse.Namespace) -> int:
+    data = client.request("GET", "/projects")
+    if args.json:
+        print_json(data)
+        return 0
+    limit = lambda value: "-" if value is None else value  # noqa: E731
+    rows = [[p["name"], f"{p['usage']['cpu']} / {limit(p['quota']['cpu'])}",
+             f"{p['usage']['memory']} / {limit(p['quota']['memory'])}",
+             f"{p['usage']['applications']} / {limit(p['quota']['applications'])}", p.get("description")]
+            for p in data["items"]]
+    table(rows, ["name", "cpu used / max", "memory used / max", "apps / max", "description"])
+    return 0
+
+
+def cmd_projects_get(client: Client, args: argparse.Namespace) -> int:
+    data = client.request("GET", f"/projects/{urllib.parse.quote(args.project, safe='')}")
+    print_json(data) if args.json else _show_project(data)
+    return 0
+
+
+def cmd_projects_create(client: Client, args: argparse.Namespace) -> int:
+    body: dict[str, Any] = {"name": args.name}
+    if args.description is not None:
+        body["description"] = args.description
+    quota = _quota(args)
+    if quota is not None:
+        # 沒給的欄位用平台預設（CPU 4、記憶體 8Gi、20 個）。
+        body["quota"] = {"cpu": "4", "memory": "8Gi", "applications": 20, **quota}
+    data = client.request("POST", "/projects", body)
+    print_json(data) if args.json else _show_project(data)
+    return 0
+
+
+def cmd_projects_update(client: Client, args: argparse.Namespace) -> int:
+    path = f"/projects/{urllib.parse.quote(args.project, safe='')}"
+    body: dict[str, Any] = {}
+    if args.description is not None:
+        body["description"] = args.description or None
+    quota = _quota(args)
+    if quota is not None:
+        current = client.request("GET", path)["quota"]
+        body["quota"] = {**current, **quota}  # 上限整份取代：沒給的沿用現在的
+    if not body:
+        raise CliError("nothing to change: give --description, --cpu, --memory or --max-apps")
+    data = client.request("PATCH", path, body)
+    print_json(data) if args.json else _show_project(data)
+    return 0
+
+
+def cmd_projects_delete(client: Client, args: argparse.Namespace) -> int:
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise CliError(f"refusing to delete project {args.project} without --yes")
+        answer = input(f"Delete project {args.project} and its k3s namespace? Type its name to confirm: ")
+        if answer.strip() != args.project:
+            info("not deleted")
+            return 1
+    client.request("DELETE", f"/projects/{urllib.parse.quote(args.project, safe='')}")
+    print(f"deleted project {args.project}")
     return 0
 
 
@@ -762,6 +860,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = asub.add_parser("list", parents=[common], help="all applications")
     p.add_argument("--limit", type=int, default=100)
+    p.add_argument("--project", help="only this project")
     p.set_defaults(handler=cmd_apps_list)
     p = asub.add_parser("get", parents=[common], help="one application, with its spec")
     p.add_argument("app")
@@ -769,6 +868,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = asub.add_parser("create", parents=[common], help="create (does not deploy)")
     p.add_argument("name")
     p.add_argument("--type", required=True, choices=APP_TYPES)
+    p.add_argument("--project", help="project to create it in (default: default); cannot change later")
     p.add_argument("--description")
     p.add_argument("--spec", metavar="FILE", help="spec as a JSON file (- = stdin)")
     p.set_defaults(handler=cmd_apps_create)
@@ -856,11 +956,39 @@ def build_parser() -> argparse.ArgumentParser:
                    help="read: look only; deploy: also deploy, roll back, run, change spec; admin: everything")
     p.add_argument("--app", action="append", metavar="APP",
                    help="only this application (repeat for more); default all")
+    p.add_argument("--project", action="append", metavar="PROJECT",
+                   help="only applications in this project, including ones created later (repeat for more); "
+                        "not together with --app")
     p.add_argument("--expires-days", type=int, metavar="DAYS", help="default: never expires")
     p.set_defaults(handler=cmd_tokens_create)
     p = tsub.add_parser("revoke", parents=[common], help="stop a token from working, right away")
     p.add_argument("token_id")
     p.set_defaults(handler=cmd_tokens_revoke)
+
+    projects = sub.add_parser("projects", help="projects: groups of applications with quotas (admin only)")
+    psub = projects.add_subparsers(dest="projects_command", metavar="ACTION", required=True)
+    quota = argparse.ArgumentParser(add_help=False)
+    quota.add_argument("--cpu", help="total CPU limit of all pods, e.g. 4, 2500m; none = unlimited")
+    quota.add_argument("--memory", help="total memory limit of all pods, e.g. 8Gi; none = unlimited")
+    quota.add_argument("--max-apps", metavar="N", help="most applications; none = unlimited")
+    p = psub.add_parser("list", parents=[common], help="all projects with usage and quota")
+    p.set_defaults(handler=cmd_projects_list)
+    p = psub.add_parser("get", parents=[common], help="one project")
+    p.add_argument("project")
+    p.set_defaults(handler=cmd_projects_get)
+    p = psub.add_parser("create", parents=[common, quota],
+                        help="create a project (default quota: 4 CPU, 8Gi, 20 applications)")
+    p.add_argument("name")
+    p.add_argument("--description")
+    p.set_defaults(handler=cmd_projects_create)
+    p = psub.add_parser("update", parents=[common, quota], help="change the description or quota")
+    p.add_argument("project")
+    p.add_argument("--description", help="'' clears it")
+    p.set_defaults(handler=cmd_projects_update)
+    p = psub.add_parser("delete", parents=[common], help="delete an empty project and its k3s namespace")
+    p.add_argument("project")
+    p.add_argument("--yes", action="store_true", help="do not ask")
+    p.set_defaults(handler=cmd_projects_delete)
 
     p = sub.add_parser("audit", parents=[common], help="who changed what (admin only), newest first, 90 days")
     p.add_argument("--app", help="only this application")

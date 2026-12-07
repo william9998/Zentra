@@ -73,13 +73,15 @@ REST 和 MCP 共用同一份 entrypoints schema、同一個 `services.runs.creat
 讓 AI（Claude Code、Cursor…）透過同一個 `/mcp` 查狀態、看 log、部署、回滾 Application（`specs/application.md`）。
 MCP key 開了 `manage_applications` 才有（建立時帶，或 `PUT /v1/mcp-keys/{id}/permissions`；Console 的 MCP 頁有開關），預設關。
 下一次 `tools/list` 就生效。同一把 key 可以同時勾 Agent 又能管理。
+可以再限定只碰幾個專案（`application_projects`，`specs/application.md`〈Project〉）：清單只列那些專案的 Application，
+其他專案的 Application 一律當作不存在（`NOT_FOUND`，不透露有什麼）；`app_create` 帶 `project`，只能建在限定的專案（省略 = `default`，或限定只有一個專案時就是那個）。
 
 | tool | 做什麼 |
 |---|---|
 | `app_list` · `app_get` | 清單（摘要）/ 一個 Application 的完整樣子（含 spec、線上版本、待處理的刪除申請） |
 | `app_status` · `app_logs` | k3s 實況、每個 Pod 最後幾行 log（`previous` 看當掉的那次） |
 | `app_deployments` · `app_deployment` · `app_revisions` | 部署紀錄 / 單筆（部署後輪詢這個）/ 版本 |
-| `app_create` · `app_update` | 建立（不部署）/ 改說明或**下一次部署**的 spec（整份取代） |
+| `app_create` · `app_update` | 建立（不部署，可帶 `project`）/ 改說明或**下一次部署**的 spec（整份取代） |
 | `app_deploy` · `app_rollback` | 部署 image / 回滾。立刻回 `PENDING` 的部署，用 `app_deployment` 輪詢 |
 | `app_runs` · `app_run` · `app_run_start` · `app_run_rerun` | 排程工作的執行紀錄、單筆（含 log）、立刻跑、重跑 |
 | `app_pause_schedule` · `app_resume_schedule` | 暫停 / 恢復排程 |
@@ -94,7 +96,7 @@ MCP key 開了 `manage_applications` 才有（建立時帶，或 `PUT /v1/mcp-ke
 **刻意做不到的事**
 - **刪除**：`app_request_delete` 只建一筆申請（`application_delete_requests`），Application 照常跑。人在 Console 的 Applications 頁（或詳細頁）按「同意刪除」才真的刪，按「拒絕」或 **24 小時**沒處理就作廢。同一個 Application 同時只有一筆待處理的申請，AI 重複申請拿回同一筆。同意 / 拒絕的 REST（`/v1/application-delete-requests/…`）要管理者憑證，MCP key 打不進去（`401`），所以 AI 沒辦法自己同意。
 - **機密的值**：讀不到、也寫不了；AI 只能在 spec 的 `secrets` 引用名稱，值由人在 Console 填。
-- MCP key、registry 憑證、Agent 的管理：沒有工具。
+- MCP key、registry 憑證、Agent、專案的管理：沒有工具。
 - 這些限制只管 MCP key。管理者 token 本身什麼都能做（含直接刪除），只給人，不要給 AI；CI 用限定權限的 `deploy` token（`specs/api.md`〈認證〉）。
 - 每次呼叫修改類工具（成功、失敗都算）記一筆操作紀錄，`source = mcp`、`actor = mcp:<key 名稱>`、`action` = 工具名（`specs/api.md`〈操作紀錄〉）；只讀的工具不記。
 

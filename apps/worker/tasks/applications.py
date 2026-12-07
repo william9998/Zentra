@@ -11,6 +11,8 @@
 - 機密（spec.secrets）：DB 讀密文 → 交易外解開 → 建這次部署專屬的 k3s Secret → 才套用 Deployment。
   結束後只留線上那次部署的 Secret（driver 的 `prune_env_secrets`）。
 - `type = mcp`：健康檢查之外還要通過 MCP 檢查（`initialize` / `tools/list`）新版才接流量，結果存進 `mcp_check`。
+- 專案（specs/application.md〈Project〉）：Application 在它專案的 namespace 裡（`default` = `APPS_NAMESPACE`）。
+  部署、執行前先確保專案的 namespace 與上限在 k3s 上（冪等）；`project_sync` / `project_delete` 處理專案本身。
 - 同一筆部署可能被派好幾次（api 一次、每分鐘撿漏又一次）。Redis 的認領鍵 `app_deploy:{id}` 保證只有一個任務在處理它；
   其他的直接結束。worker 中途掛掉時認領鍵留著，等「上線上限 + 5 分鐘」後撿漏把它收成 FAILED。
 """
@@ -71,6 +73,46 @@ def _k3s():
                 "ZENTRA_KUBECONFIG_FILE=deploy/k3s/kubeconfig.worker (see deploy/k3s/README.md)"
             ) from exc
     return _driver
+
+
+def _project(conn, project_id: uuid.UUID) -> dict | None:
+    """Application 所在的專案；`default`（沒有自己的 namespace）回 None。"""
+    rec = conn.execute("SELECT name, namespace, cpu_millis, memory_mib FROM projects WHERE id = %(id)s",
+                       {"id": project_id}).fetchone()
+    return dict(rec) if rec and rec["namespace"] else None
+
+
+def _project_by_app_name(app_name: str) -> dict | None:
+    with db.connection() as conn:
+        rec = conn.execute("SELECT project_id FROM applications WHERE name = %(n)s", {"n": app_name}).fetchone()
+        return _project(conn, rec["project_id"]) if rec else None
+
+
+def _scoped(project: dict | None, *, ensure: bool = False):
+    """這個專案的 driver。`ensure`：先確保 namespace、權限、網路規則、上限都在（建不起來拋 RolloutFailed）。"""
+    from kubernetes.client.rest import ApiException
+
+    from apps.sandbox.drivers.k3s_apps import RolloutFailed
+
+    driver = _k3s()
+    if project is None:
+        return driver
+    driver = driver.scoped(project["namespace"])
+    if ensure:
+        try:
+            driver.ensure_namespace(project["name"], cpu_millis=project["cpu_millis"],
+                                    memory_mib=project["memory_mib"])
+        except ApiException as exc:
+            raise RolloutFailed(f"could not prepare the project's namespace {project['namespace']}: "
+                                f"{exc.status} {exc.reason}", stage="CONFIG") from exc
+    return driver
+
+
+def _all_namespaces() -> list[str]:
+    """所有放 Application 的 namespace：default 專案的 + 每個專案的。"""
+    with db.connection() as conn:
+        recs = conn.execute("SELECT namespace FROM projects WHERE namespace IS NOT NULL ORDER BY name").fetchall()
+    return [settings.apps_namespace, *(rec["namespace"] for rec in recs)]
 
 
 def _error(message: str, stage: str, details: dict | None = None) -> dict:
@@ -259,15 +301,19 @@ def _deploy(task, did: uuid.UUID) -> None:
         app_name = app.name
         app_type = app.type
         paused = app.schedule_paused_at is not None
+        project = _project(conn, app.project_id)
 
     # ── 2. 動 k3s（交易外）──────────────────────────────────────────
     from apps.sandbox.drivers.k3s_apps import RolloutFailed
 
     timeout = settings.apps_rollout_timeout_seconds
     try:
-        driver = _k3s()
+        driver = _scoped(project, ensure=True)
     except NotConfigured as exc:
         _finish(did, DeploymentStatus.FAILED, error=_error(str(exc), "CONFIG"))
+        return
+    except RolloutFailed as exc:
+        _finish(did, DeploymentStatus.FAILED, error=_error(str(exc), exc.stage, exc.details))
         return
     log.info("deploying app=%s revision=%s deployment=%s", app_name, revision.number, did)
     keep_on_failure = {str(previous_deployment)} if previous_deployment else set()
@@ -352,10 +398,11 @@ def teardown(self, application_id: str) -> None:
         busy = conn.execute(
             "SELECT 1 FROM application_deployments WHERE application_id = %(id)s AND status = %(s)s LIMIT 1",
             {"id": aid, "s": DeploymentStatus.IN_PROGRESS.value}).fetchone()
+        project = _project(conn, app.project_id)
     if busy is not None:
         raise self.retry(countdown=RETRY_SECONDS)
     try:
-        _k3s().teardown(app.name)
+        _scoped(project).teardown(app.name)
     except NotConfigured:
         log.warning("k3s is not configured; deleting application %s from the database only", app.name)
     with db.transaction() as conn:
@@ -370,7 +417,7 @@ def inspect(app_name: str, kind: str, params: dict) -> dict:
     from kubernetes.client.rest import ApiException
 
     try:
-        driver = _k3s()
+        driver = _scoped(_project_by_app_name(app_name))
     except NotConfigured as exc:
         return {"error": {"reason": "NOT_CONFIGURED", "message": str(exc)}}
     try:
@@ -395,21 +442,25 @@ def mcp_gates() -> None:
     from kubernetes.client.rest import ApiException
 
     try:
-        driver = _k3s()
+        base = _k3s()
     except NotConfigured:
         return
-    try:
-        pods = driver.pending_mcp_pods()
-        if not pods:
-            return
-        with db.connection() as conn:
-            recs = conn.execute(
-                "SELECT d.id FROM application_deployments d JOIN applications a ON a.id = d.application_id "
-                "WHERE a.type = 'mcp' AND d.status = %(s)s AND d.revision_id = a.live_revision_id",
-                {"s": DeploymentStatus.SUCCEEDED.value}).fetchall()
-        driver.reconcile_mcp_gates(pods, {str(rec["id"]) for rec in recs})
-    except ApiException as exc:
-        log.warning("mcp gate reconcile failed: %s %s", exc.status, exc.reason)
+    live: set[str] | None = None
+    for namespace in _all_namespaces():
+        driver = base.scoped(namespace)
+        try:
+            pods = driver.pending_mcp_pods()
+            if not pods:
+                continue
+            if live is None:
+                with db.connection() as conn:
+                    live = {str(rec["id"]) for rec in conn.execute(
+                        "SELECT d.id FROM application_deployments d JOIN applications a ON a.id = d.application_id "
+                        "WHERE a.type = 'mcp' AND d.status = %(s)s AND d.revision_id = a.live_revision_id",
+                        {"s": DeploymentStatus.SUCCEEDED.value}).fetchall()}
+            driver.reconcile_mcp_gates(pods, live)
+        except ApiException as exc:
+            log.warning("mcp gate reconcile failed in %s: %s %s", namespace, exc.status, exc.reason)
 
 
 @celery_app.task(name="zentra.app.sweep")
@@ -495,11 +546,16 @@ def start_run(self, run_id: str) -> None:
             return
         revision = _revision(conn, run.revision_id)
         ciphertexts = _secret_ciphertexts(conn, app.id, revision)
+        project = _project(conn, app.project_id)
     try:
-        driver = _k3s()
+        driver = _scoped(project, ensure=True)
     except NotConfigured as exc:
         with db.transaction() as conn:
             _finish_run(conn, rid, {"status": "FAILED", "reason": "NotConfigured", "message": str(exc)})
+        return
+    except RolloutFailed as exc:
+        with db.transaction() as conn:
+            _finish_run(conn, rid, {"status": "FAILED", "reason": exc.stage, "message": str(exc)})
         return
     deployment_id = run.deployment_id or rid
     try:
@@ -529,8 +585,10 @@ def sync_schedule(application_id: str) -> None:
     if rec is None:
         return
     app = Application.from_row(rec)
+    with db.connection() as conn:
+        project = _project(conn, app.project_id)
     try:
-        driver = _k3s()
+        driver = _scoped(project)
     except NotConfigured:
         return
     driver.set_paused(app.name, app.schedule_paused_at is not None)
@@ -563,15 +621,20 @@ def _sync_runs() -> None:
     from apps.api.rows import ApplicationRun
 
     try:
-        driver = _k3s()
+        base = _k3s()
     except NotConfigured:
         return
-    # 1. k3s 現況（交易外）。
-    try:
-        jobs = driver.jobs()
-    except ApiException as exc:
-        log.warning("could not list jobs: %s %s", exc.status, exc.reason)
-        return
+    # 1. k3s 現況（交易外），每個專案的 namespace 各看一次。任何一個讀不到就這輪不做：
+    #    不然那個 namespace 的 Job 會被當成「不見了」。
+    jobs = []
+    drivers = {}
+    for namespace in _all_namespaces():
+        drivers[namespace] = base.scoped(namespace)
+        try:
+            jobs.extend({**job, "namespace": namespace} for job in drivers[namespace].jobs())
+        except ApiException as exc:
+            log.warning("could not list jobs in %s: %s %s", namespace, exc.status, exc.reason)
+            return
     names = [job["name"] for job in jobs]
     now = datetime.now(UTC)
     # 2. 對照 DB。
@@ -622,7 +685,7 @@ def _sync_runs() -> None:
         if run is None or job["outcome"] is not None or not job["pods"] or not _is_open(run.status):
             continue
         try:
-            text, truncated = driver.job_log(job["pods"])
+            text, truncated = drivers[job["namespace"]].job_log(job["pods"])
         except ApiException:
             continue
         if text:
@@ -638,7 +701,7 @@ def _sync_runs() -> None:
         text, truncated = ("", False)
         if run is not None and _is_open(run.status):
             try:
-                text, truncated = driver.job_log(job["pods"])
+                text, truncated = drivers[job["namespace"]].job_log(job["pods"])
             except ApiException:
                 log.warning("could not read the log of job %s", job["name"])
             with db.transaction() as conn:
@@ -652,7 +715,7 @@ def _sync_runs() -> None:
             log.info("run finished app=%s job=%s status=%s reason=%s", job["app"], job["name"],
                      job["outcome"]["status"], job["outcome"].get("reason"))
         try:
-            driver.delete_job(job["name"])  # 停掉（拉不到 image 這種）並收掉；紀錄已經在 DB
+            drivers[job["namespace"]].delete_job(job["name"])  # 停掉（拉不到 image 這種）並收掉；紀錄已經在 DB
         except ApiException:
             log.warning("could not delete job %s", job["name"])
     # 4. DB 說在跑、k3s 卻沒有 Job 的。
@@ -689,3 +752,49 @@ def _uuid7():
     from apps.api.ids import uuid7
 
     return uuid7()
+
+
+# ── 專案（specs/application.md〈Project〉）────────────────────────────
+
+
+@celery_app.task(name="zentra.project.sync", bind=True, max_retries=5, acks_late=True)
+def project_sync(self, project_id: str) -> None:
+    """專案建立 / 修改後：namespace、權限、網路規則、上限跟上 DB。部署前也會再確保一次，這裡失敗不致命。"""
+    from kubernetes.client.rest import ApiException
+
+    from apps.sandbox.drivers.k3s_apps import RolloutFailed
+
+    with db.connection() as conn:
+        project = _project(conn, uuid.UUID(project_id))
+    if project is None:
+        return
+    try:
+        _scoped(project, ensure=True)
+    except NotConfigured:
+        return
+    except (RolloutFailed, ApiException) as exc:
+        log.warning("could not sync project %s: %s", project["name"], exc)
+        raise self.retry(countdown=10) from exc
+    log.info("project synced project=%s namespace=%s", project["name"], project["namespace"])
+
+
+@celery_app.task(name="zentra.project.delete", bind=True, max_retries=5, acks_late=True)
+def project_delete(self, namespace: str) -> None:
+    """專案刪掉之後收掉它的 namespace（專案要先空了才刪得掉，裡面不會有 Application）。"""
+    from kubernetes.client.rest import ApiException
+
+    from apps.api.services.projects import NAMESPACE_PREFIX
+
+    if not namespace.startswith(NAMESPACE_PREFIX):
+        return
+    with db.connection() as conn:
+        if conn.execute("SELECT 1 FROM projects WHERE namespace = %(ns)s", {"ns": namespace}).fetchone():
+            return  # 同名專案又建回來了
+    try:
+        _k3s().scoped(namespace).delete_namespace()
+    except NotConfigured:
+        return
+    except ApiException as exc:
+        log.warning("could not delete namespace %s: %s %s", namespace, exc.status, exc.reason)
+        raise self.retry(countdown=10) from exc
+    log.info("project namespace deleted namespace=%s", namespace)

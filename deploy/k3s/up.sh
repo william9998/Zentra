@@ -35,6 +35,10 @@ kubectl apply --server-side --force-conflicts \
 kubectl -n keda rollout status deploy/keda-operator --timeout=300s
 kubectl -n keda rollout status deploy/keda-metrics-apiserver --timeout=300s
 
+# 舊版把 Application 權限寫成 zentra-apps 裡的 Role；現在是 ClusterRole zentra-app-manager（每個專案綁一份）。
+# RoleBinding 的 roleRef 不能改，舊的要先刪。
+kubectl -n zentra-apps delete rolebinding zentra-worker --ignore-not-found >/dev/null 2>&1 || true
+kubectl -n zentra-apps delete role zentra-worker --ignore-not-found >/dev/null 2>&1 || true
 kubectl apply -f "$HERE/manifests/"
 # 預設 ServiceAccount 不掛 token：容器裡不能有任何 k3s 憑證（CLAUDE.md 底線）。
 # 它是 namespace 建好後才由 k3s 補上的，所以用 patch，不放進 manifest。
@@ -47,7 +51,7 @@ kubectl -n zentra-apps patch serviceaccount default -p '{"automountServiceAccoun
 until kubectl -n zentra-ingress get deploy zentra-traefik >/dev/null 2>&1; do sleep 2; done
 kubectl -n zentra-ingress rollout status deploy/zentra-traefik --timeout=300s
 
-# worker 的 kubeconfig：只有 zentra-agents namespace 的權限。
+# worker 的 kubeconfig：zentra-agents、zentra-apps 與專案 namespace（zentra-apps-*）的權限。
 # worker 在 compose 裡，從容器看主機是 host.docker.internal（k3s 憑證已含這個名字）。
 until [ -n "$(kubectl -n zentra-agents get secret zentra-worker-token -o jsonpath='{.data.token}' 2>/dev/null)" ]; do sleep 1; done
 TOKEN="$(kubectl -n zentra-agents get secret zentra-worker-token -o jsonpath='{.data.token}' | base64 -d)"

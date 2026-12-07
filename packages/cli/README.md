@@ -30,9 +30,9 @@ zentra logout
 
 | 指令 | 做什麼 |
 |---|---|
-| `zentra apps list` | 全部 Application：類型、線上版本、最近一次部署、網址 |
+| `zentra apps list [--project P]` | 全部 Application：類型、專案、線上版本、最近一次部署、網址 |
 | `zentra apps get APP` | 一個 Application，含下一次部署會用的 spec、排程、AI 送來的刪除申請 |
-| `zentra apps create NAME --type api\|mcp\|agent\|cronjob\|worker [--description D] [--spec FILE]` | 建立（不會部署） |
+| `zentra apps create NAME --type api\|mcp\|agent\|cronjob\|worker [--project P] [--description D] [--spec FILE]` | 建立（不會部署）。`--project` 省略 = `default`，建立後不能換 |
 | `zentra apps update APP [--description D] [--spec FILE]` | 改**下一次部署**用的設定，不會自己重新部署；`--spec` 是整份 spec |
 | `zentra apps delete APP [--yes]` | 刪除（k3s 資源、版本、紀錄、機密一起），要打一次名稱確認；沒有終端機（CI）要 `--yes` |
 | `zentra apps status APP` | k3s 上**現在**在跑什麼：每個 Pod 的版本、就緒、重啟次數、上次結束原因、最近警告 |
@@ -47,8 +47,12 @@ zentra logout
 | `zentra secrets list APP` | 機密名稱、哪些環境變數在用；**沒有值** |
 | `zentra secrets set APP NAME [--from-file FILE]` | 存值：終端機會問兩次（不顯示）；或從檔案、stdin 讀（結尾一個換行會去掉）。下一次部署起生效 |
 | `zentra secrets unset APP NAME` | 刪除；spec 還在用的不能刪 |
-| `zentra tokens create NAME --role read\|deploy\|admin [--app APP]… [--expires-days N]` | 發限定權限的 token，**只印這一次**（印到 stdout，說明在 stderr，可直接 `> file`） |
+| `zentra tokens create NAME --role read\|deploy\|admin [--app APP]… \| [--project P]… [--expires-days N]` | 發限定權限的 token，**只印這一次**（印到 stdout，說明在 stderr，可直接 `> file`）。`--app` 和 `--project` 二選一；`--project` 包含之後在那個專案新建的 |
 | `zentra tokens list` · `zentra tokens revoke ID` | token 清單（狀態、最後使用時間，沒有 token 本身）· 撤銷，立刻失效 |
+| `zentra projects list` · `zentra projects get P` | 專案：用量 / 上限（CPU、記憶體、Application 數）。admin |
+| `zentra projects create NAME [--cpu C] [--memory M] [--max-apps N] [--description D]` | 建立；沒給的上限用預設（4、8Gi、20），`none` = 不限 |
+| `zentra projects update P [--cpu C] [--memory M] [--max-apps N] [--description D]` | 改上限（沒給的沿用）；調低不影響已經在跑的，之後的部署會被擋 |
+| `zentra projects delete P [--yes]` | 刪空的專案（還有 Application 會被拒絕） |
 | `zentra audit [--app APP] [--actor WHO] [--outcome OK\|DENIED\|FAILED] [--source rest\|mcp]` | 操作紀錄：誰在什麼時候改了什麼，新的在前、90 天 |
 
 `--spec FILE` 是 JSON 檔（`-` = stdin），格式見 `specs/application.md`〈spec〉，或看 `zentra apps get APP --json` 的 `spec`。

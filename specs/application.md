@@ -6,9 +6,9 @@ Agent（`specs/agent.md`）是「平台收請求、容器來拿工作」。Appli
 不需要 Zentra SDK，任何語言、任何框架都可以。只跑在 k3s（`deploy/k3s/README.md`），Docker 模式沒有 Application。
 
 範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· `examples/hello-cronjob/`（排程工作）· `examples/hello-worker/`（背景工作）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow，用 `zentra` CLI）· 指令工具：`packages/cli/`（見〈CLI 與 CI〉）。
-Console：`/console/applications`（清單、建立、私有 registry）· `/console/applications/{name}`（部署、紀錄與失敗原因、版本與回滾、執行狀況、log、機密、設定、刪除；排程工作另有執行紀錄、立刻跑、重跑、暫停排程）。
+Console：`/console/applications`（清單、專案篩選、建立、私有 registry）· `/console/applications/{name}`（部署、紀錄與失敗原因、版本與回滾、執行狀況、log、機密、設定、刪除；排程工作另有執行紀錄、立刻跑、重跑、暫停排程）。
 
-程式：REST `apps/api/routers/applications.py` · 邏輯 `apps/api/services/applications.py` · 加密 `apps/api/services/apps_vault.py` · 部署任務 `apps/worker/tasks/applications.py` · k3s 資源 `apps/sandbox/drivers/k3s_apps.py`。
+程式：REST `apps/api/routers/applications.py` · `apps/api/routers/projects.py` · 邏輯 `apps/api/services/applications.py` · 專案與上限 `apps/api/services/projects.py` · 加密 `apps/api/services/apps_vault.py` · 部署任務 `apps/worker/tasks/applications.py` · k3s 資源 `apps/sandbox/drivers/k3s_apps.py`。
 
 ## image 要符合什麼
 
@@ -38,6 +38,35 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 - 排程工作 `cronjob`：見〈排程工作〉。定時跑、只手動跑（不設排程）都是這個類型。原本另有 `etl`，和 `cronjob` 運作完全相同，已併入（migration 0018 把既有的 `etl` 改成 `cronjob`）。
 - 背景工作 `worker`：見〈背景工作〉。
 - 類型建立後不能改。
+
+每個 Application 屬於一個**專案**（見〈Project〉），建立時選，之後不能換。
+
+## Project
+
+把 Application 分組，各自有用量上限：一組用爆不會拖垮別組。只有 admin 能建立、修改、刪除專案（Console `/console/access`、CLI `zentra projects`）。
+
+| | |
+|---|---|
+| `default` | 原本的 Application 都在這裡（migration 0022），namespace 沿用 `APPS_NAMESPACE`（`zentra-apps`），預設不限。不能刪 |
+| 其他專案 | 名稱規則同 Application（≤ 30）；k3s namespace `zentra-apps-<名稱>`，由 worker 建 |
+| 名稱與網址 | Application 名稱仍然**全平台唯一**，網址不變（`<name>.<APPS_DOMAIN>`），不帶專案 |
+| 刪除 | 只能刪空的專案（還有 Application → `409 VERSION_CONFLICT`，`details.applications`）；刪掉後 worker 收掉 namespace |
+
+**上限**（`quota`，欄位給 `null` = 不限；新專案沒給 = CPU `4`、記憶體 `8Gi`、20 個 Application）：
+
+- `cpu` / `memory`：全部 Pod 的**上限**加總（不是實際用量）。每個 Pod 算 `max(spec.resources, netguard 的 100m / 16Mi)`；服務、背景工作 = 線上版本 × `replicas`；排程工作 = 1 個 Pod（同時只跑一個）。
+- 換版時新舊版會短暫同時跑：算的是**尖峰** = max(舊版全部 + 一個新 Pod, 新版全部)。背景工作 `stop_first`、排程工作、第一次部署只算新版。
+- `applications`：Application 數（含刪除中的）。
+- **部署 / 回滾前就算好**，超過當場 `422 VALIDATION_ERROR`，`details = {reason: "PROJECT_QUOTA", resource: "cpu" | "memory" | "applications", limit, in_use, needed}`，訊息寫明差多少。同一個專案的部署請求一個一個算（鎖專案列），不會兩個各自沒超、加起來超過。
+- k3s 再擋一次（namespace 的 ResourceQuota `project-quota`）。上限剛被調低、平台還沒算到時，Pod 建不出來 → 部署 `FAILED`，stage `ROLLOUT`，`details.reason = "PROJECT_QUOTA"`，退回舊版。
+- 調低到比現在用量還低也可以：已經在跑的不受影響，之後的部署會被擋。
+
+**k3s 上**（`apps/sandbox/drivers/k3s_apps.py` 的 `ensure_namespace`；建立 / 修改專案時與每次部署、執行前都會確保一次）：
+namespace 帶 Pod Security `restricted`；網路規則同 `zentra-apps`（全擋 + 只准入口連進來）；worker 的權限是 RoleBinding → ClusterRole `zentra-app-manager`；預設 ServiceAccount 不掛 token；ResourceQuota。
+worker 能建 namespace 與綁權限，但 k3s 的准入規則（`deploy/k3s/manifests/35-projects.yaml`）限制它：只能碰 `zentra-apps-*` 的 namespace、一定帶 `restricted`；RoleBinding 只能建在 `zentra-apps-*`、只能綁 `zentra-app-manager` 給它自己。
+不同專案的 Application 之間不能互連（namespace 預設全擋），同一個專案裡也一樣（同專案互連還沒做）。
+
+**權限**：限定權限的 token 可以限定專案（`specs/api.md`〈認證〉），MCP key 的管理工具也可以（`specs/mcp.md`〈管理 Application〉）；都包含之後在那些專案新建的 Application。
 
 ## spec
 
@@ -239,7 +268,7 @@ k3s：有排程 → CronJob `app-<name>`（照排程建 Job `app-<name>-<分鐘�
 
 ## 網路（和 Agent 是兩套規則）
 
-| | Agent 容器（`zentra-agents`） | Application（`zentra-apps`） |
+| | Agent 容器（`zentra-agents`） | Application（`zentra-apps` 與 `zentra-apps-*`） |
 |---|---|---|
 | 連進來 | 不行 | 只有入口（Traefik）可以 |
 | 連出去 | 只有 app 的 `:8001` | 預設全擋（含 DNS），照 `spec.egress` 逐條開 |
@@ -251,7 +280,7 @@ k3s：有排程 → CronJob `app-<name>`（照排程建 Job `app-<name>-<分鐘�
 ## 對外網址
 
 `{APPS_PUBLIC_SCHEME}://{name}.{APPS_DOMAIN}:{APPS_PUBLIC_PORT}`，開發時是 `http://<name>.apps.localhost:18080`
-（`*.localhost` 在瀏覽器與 curl 都指回本機，不用設 DNS）。入口是 `zentra-ingress` 裡的 Traefik，只看 `zentra-apps` 裡 class `zentra` 的 Ingress。
+（`*.localhost` 在瀏覽器與 curl 都指回本機，不用設 DNS）。入口是 `zentra-ingress` 裡的 Traefik，只看 class `zentra` 的 Ingress（每個專案的 namespace 都看；這個 class 的 Ingress 只有 worker 建得出來）。
 現在沒有 TLS、沒有在入口做認證：服務自己要驗身分。
 
 ## 一次部署
@@ -265,7 +294,7 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 
 - **新的先起來、通過健康檢查才收舊的**，新版壞掉時舊版一直在服務（背景工作看 `rollout`，見〈背景工作〉）。實測（2026-12-06）：換版期間每 0.2 秒打一次，0 失敗；新版一啟動就掛時舊版 48/48 成功。
 - 判失敗：拉不到 image、容器設定錯、啟動時重啟 3 次、netguard 確認不了隔離、MCP 檢查沒過（`type = mcp`）、`APPS_ROLLOUT_TIMEOUT_SECONDS`（300）內沒就緒。
-  `error.code = DEPLOYMENT_FAILED`，`details.stage` ∈ `CONFIG`（k3s 沒設定、registry 憑證或機密解不開、機密被刪了）/ `IMAGE`（平台不符）/ `APPLY`（k3s 拒絕資源）/ `ROLLOUT` / `MCP`（見〈MCP 檢查〉），`details.pods` 附每個 Pod 的狀態、上次結束原因（例 `OOMKilled`）與最後 20 行 log。
+  `error.code = DEPLOYMENT_FAILED`，`details.stage` ∈ `CONFIG`（k3s 沒設定、registry 憑證或機密解不開、機密被刪了、專案 namespace 建不起來）/ `IMAGE`（平台不符）/ `APPLY`（k3s 拒絕資源）/ `ROLLOUT` / `MCP`（見〈MCP 檢查〉），`details.pods` 附每個 Pod 的狀態、上次結束原因（例 `OOMKilled`）與最後 20 行 log。
 - 同一個 Application 同時只有一筆 `IN_PROGRESS`。排隊時又有更新的進來，舊的變 `SUPERSEDED`（CI 連推三次只部署第一筆和最後一筆）。
 - 部署帶的 `spec` 只用在那一次，**成功上線後**才成為 Application 的 spec；失敗的設定不留下來。
 - `SUCCEEDED` 之後最多約 5 秒，偶爾還會打到舊版（舊版收尾等入口更新的那 5 秒）。
@@ -274,12 +303,12 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 
 ## REST
 
-要管理者 token，或權限夠的限定權限 token（`specs/api.md`〈認證〉：`read` 只讀、`deploy` 再加部署 / 回滾 / 執行 / 暫停 / 改 spec，建立、刪除、機密的值只有 admin）。`{app}` 可以是 UUID 或名稱。
+要管理者 token，或權限夠的限定權限 token（`specs/api.md`〈認證〉：`read` 只讀、`deploy` 再加部署 / 回滾 / 執行 / 暫停 / 改 spec，建立、刪除、機密的值、專案只有 admin）。`{app}` 可以是 UUID 或名稱，`{project}` 是名稱或 UUID。
 
 | Method | Path | 回應 | 說明 |
 |---|---|---|---|
-| `POST` | `/v1/applications` | `201` | `{name, type, description?, spec?}`。只建立，不部署。名稱重複 `422` |
-| `GET` | `/v1/applications` | `200` | 分頁 |
+| `POST` | `/v1/applications` | `201` | `{name, type, project?, description?, spec?}`。`project` 省略 = `default`。只建立，不部署。名稱重複、沒有這個專案、專案的 Application 數到上限 `422` |
+| `GET` | `/v1/applications` | `200` | 分頁；`?project=` 只列那個專案。限定專案的 token 只看得到自己的 |
 | `GET` | `/v1/applications/{app}` | `200` | 含 `endpoint`、`live_revision`、`latest_deployment`；排程工作另有 `schedule: {schedule, timezone, paused, next_run_at}`（線上版本的排程） |
 | `PATCH` | `/v1/applications/{app}` | `200` | `{description?, spec?}`：改**下一次部署**的設定，不會自己重新部署 |
 | `DELETE` | `/v1/applications/{app}` | `202` | 登記刪除（`deleting: true`）；worker 收掉 k3s 資源後連 revision、部署紀錄一起刪 |
@@ -299,6 +328,11 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 | `POST` | `/v1/applications/{app}/runs/{run_id}/rerun` | `202` | 重跑（用現在線上的版本）；原本那筆還沒跑完 `409` |
 | `POST` | `/v1/applications/{app}/pause` · `/resume` | `200` | 暫停 / 恢復排程，冪等；回 Application |
 | `GET` | `/v1/deployments/{id}` | `200` | CI 輪詢用 |
+| `GET` | `/v1/projects` | `200` | 全部專案（`default` 在最前），含 `namespace`、`quota`、`usage`（現在算進上限的量）。admin |
+| `GET` | `/v1/projects/{project}` | `200` | admin |
+| `POST` | `/v1/projects` | `201` | `{name, description?, quota?: {cpu, memory, applications}}`。名稱重複或叫 `default` `422`。admin |
+| `PATCH` | `/v1/projects/{project}` | `200` | `{description?, quota?}`，`quota` 整份取代。admin |
+| `DELETE` | `/v1/projects/{project}` | `204` | 只能刪空的（`409`）；`default` `422`。admin |
 
 `Idempotency-Key`：同 key 同內容回同一筆（不重做、也不再問 registry），同 key 不同內容 `409 VERSION_CONFLICT`（`details.deployment_id`）。「同內容」比的是呼叫端送的字串：同一個 tag 重送算同內容，即使 tag 已經指到別的 digest。
 
@@ -309,7 +343,7 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 ```
 
 `actor`：`admin-token`（帶 Bearer）· `console`（cookie）· `token:<名稱>`（限定權限的 token，≤ 32 字）· `anonymous`（沒設管理者 token 的平台）· `mcp:<key 名稱>`（AI 透過 MCP，見 `specs/mcp.md`〈管理 Application〉）。每個修改動作另外記在操作紀錄（`specs/api.md`〈操作紀錄〉）。
-Application 的回應多一個 `delete_request`：AI 送來、還在等人處理的刪除申請（沒有是 `null`）。
+Application 的回應有 `project`（專案名稱），另有 `delete_request`：AI 送來、還在等人處理的刪除申請（沒有是 `null`）。
 
 ## 設定
 
@@ -317,7 +351,7 @@ Application 的回應多一個 `delete_request`：AI 送來、還在等人處理
 |---|---|---|
 | `ZENTRA_APPS_SECRET_KEY` | 空 | 私有 registry 憑證與 Application 機密的加密鑰匙（Fernet），app 與 worker 同一把。不用私有 image、不用機密就不必設。舊名 `ZENTRA_REGISTRY_SECRET_KEY` 照樣認得 |
 | `ZENTRA_KUBECONFIG_FILE` | 空 | compose 主機上 worker 的 kubeconfig（`deploy/k3s/kubeconfig.worker`）。沒給 → 部署 `FAILED`，stage `CONFIG` |
-| `APPS_NAMESPACE` | `zentra-apps` | |
+| `APPS_NAMESPACE` | `zentra-apps` | `default` 專案的 namespace。其他專案是 `zentra-apps-<名稱>` |
 | `APPS_DOMAIN` | `apps.localhost` | 網址的網域；正式環境把 `*.<domain>` 的 DNS 指到入口 |
 | `APPS_PUBLIC_SCHEME` / `APPS_PUBLIC_PORT` | `http` / `18080` | 網址用；port 0 = 不帶 port |
 | `APPS_INGRESS_CLASS` | `zentra` | |

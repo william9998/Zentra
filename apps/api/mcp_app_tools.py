@@ -6,7 +6,10 @@ MCP key 開了 `manage_applications` 才有這些工具。流程全部走 `servi
 刻意做不到的事：
 - **刪除**：只能 `app_request_delete` 建一筆申請，人在 Console 同意才刪（`services/app_delete_requests.py`）。
 - **機密的值**：讀不到、也寫不了，只能在 spec 裡引用機密名稱；值由人在 Console 填。
-- 管理 MCP key、registry 憑證：沒有工具。
+- 管理 MCP key、registry 憑證、專案：沒有工具。
+
+key 限定了專案（`application_projects`）時，每個工具先確認 Application 在那些專案裡；
+不在的一律當作不存在（NOT_FOUND），不透露別的專案有什麼。
 """
 
 from __future__ import annotations
@@ -70,6 +73,21 @@ def _audited(fn: Callable[..., Awaitable[Any]], key: McpKey, actor: str) -> Call
     return wrapper
 
 
+def _scoped(fn: Callable[..., Awaitable[Any]], projects: list[str]) -> Callable[..., Awaitable[Any]]:
+    """帶 `app` 參數的工具：Application 不在這把 key 的專案裡就當作不存在。"""
+
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        ref = kwargs.get("app")
+        if isinstance(ref, str):
+            app = await _guard(ops.get_application(ref))
+            if app.project not in projects:
+                raise ToolError("NOT_FOUND: application not found")
+        return await fn(*args, **kwargs)
+
+    return wrapper
+
+
 def _dump(model: Any) -> dict[str, Any]:
     return model.model_dump(mode="json")
 
@@ -91,9 +109,10 @@ def _summary(app: Any) -> dict[str, Any]:
 def build_tools(key: McpKey, *, console_url: str) -> list[Tool]:
     """這把 key 的管理工具。每個 `/mcp` 請求建一次（同 Agent 工具，沒有跨請求狀態）。"""
     actor = f"mcp:{key.name}"[:32]
+    allowed = key.application_projects
 
     async def app_list(limit: Annotated[int, Field(ge=1, le=100)] = 50) -> dict[str, Any]:
-        items, more = await _guard(ops.list_applications(limit=limit, cursor=None))
+        items, more = await _guard(ops.list_applications(limit=limit, cursor=None, projects=allowed))
         return {"applications": [_summary(app) for app in items], "more": more is not None}
 
     async def app_get(app: AppRef) -> dict[str, Any]:
@@ -116,7 +135,10 @@ def build_tools(key: McpKey, *, console_url: str) -> list[Tool]:
         return {"deployments": [_dump(item) for item in items]}
 
     async def app_deployment(deployment_id: Annotated[str, Field(min_length=1, max_length=64)]) -> dict[str, Any]:
-        return _dump(await _guard(ops.get_deployment(deployment_id)))
+        deployment = await _guard(ops.get_deployment(deployment_id))
+        if allowed is not None and (await _guard(ops.get_application(deployment.application_id))).project not in allowed:
+            raise ToolError("NOT_FOUND: deployment not found")
+        return _dump(deployment)
 
     async def app_revisions(app: AppRef, limit: Annotated[int, Field(ge=1, le=100)] = 20) -> dict[str, Any]:
         items, _ = await _guard(ops.list_revisions(app, limit=limit, cursor=None))
@@ -127,8 +149,20 @@ def build_tools(key: McpKey, *, console_url: str) -> list[Tool]:
         type: Literal["api", "mcp", "agent", "cronjob", "worker"],
         description: str | None = None,
         spec: Annotated[dict[str, Any] | None, Field(description="see app_get of an existing app; omit for defaults")] = None,
+        project: Annotated[str | None, Field(
+            description="project to create it in (cannot change later); omit = default, or the only project "
+                        "this key may use")] = None,
     ) -> dict[str, Any]:
-        body = {"name": name, "type": type, "description": description}
+        if project is None:
+            if allowed is None or "default" in allowed:
+                project = "default"
+            elif len(allowed) == 1:
+                project = allowed[0]
+            else:
+                raise ToolError(f"VALIDATION_ERROR: choose a project: {', '.join(allowed)}")
+        if allowed is not None and project not in allowed:
+            raise ToolError(f"PERMISSION_DENIED: this key may only create applications in: {', '.join(allowed)}")
+        body = {"name": name, "type": type, "description": description, "project": project}
         if spec is not None:
             body["spec"] = spec
         request = await _guard(_validated(CreateApplicationRequest, body))
@@ -236,8 +270,12 @@ def build_tools(key: McpKey, *, console_url: str) -> list[Tool]:
         (app_request_delete, "Ask a person to delete an application. This does NOT delete anything: a person "
                              "approves or rejects it in the Console; it expires after 24 hours.", _WRITE),
     ]
-    return [Tool.from_function(fn if annotations is _READ else _audited(fn, key, actor),
-                               name=fn.__name__, description=text, annotations=annotations)
+    def wrap(fn: Callable[..., Awaitable[Any]], annotations: ToolAnnotations) -> Callable[..., Awaitable[Any]]:
+        if allowed is not None:
+            fn = _scoped(fn, allowed)
+        return fn if annotations is _READ else _audited(fn, key, actor)
+
+    return [Tool.from_function(wrap(fn, annotations), name=fn.__name__, description=text, annotations=annotations)
             for fn, text, annotations in specs]
 
 

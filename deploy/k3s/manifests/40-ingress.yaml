@@ -47,7 +47,8 @@ spec:
         enabled: false
       kubernetesIngress:
         enabled: true
-        namespaces: ["zentra-apps"]
+        # 不限 namespace：每個專案有自己的 namespace（zentra-apps-*）。只認 ingressClass zentra，
+        # 而 zentra Ingress 只有 worker 建得出來。
     logs:
       access:
         enabled: true

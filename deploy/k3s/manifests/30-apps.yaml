@@ -34,13 +34,14 @@ spec:
     - namespaceSelector:
         matchLabels: { kubernetes.io/metadata.name: zentra-ingress }
 ---
-# worker 管 Application 的權限，只到 zentra-apps。secrets 用在私有 registry 的 pull secret 與機密快照。
+# worker 管 Application 的權限。寫成 ClusterRole 但只用 RoleBinding 綁：每個專案的 namespace 各綁一份
+# （`default` 專案 = 這個 namespace；其他專案由 worker 建 namespace 時綁，見 35-projects.yaml）。
+# secrets 用在私有 registry 的 pull secret 與機密快照。
 # MCP 檢查（type = mcp）：pods/proxy 經過 API server 打還沒接流量的新 Pod，pods/status 把就緒條件設成 True。
 apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
+kind: ClusterRole
 metadata:
-  name: zentra-worker
-  namespace: zentra-apps
+  name: zentra-app-manager
 rules:
 - apiGroups: [""]
   resources: ["pods", "pods/log", "services", "events", "secrets"]
@@ -61,11 +62,18 @@ rules:
 - apiGroups: ["networking.k8s.io"]
   resources: ["ingresses", "networkpolicies"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+# 專案的上限（ResourceQuota `project-quota`）；新 namespace 的預設 ServiceAccount 關掉自動掛 token。
+- apiGroups: [""]
+  resources: ["resourcequotas"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["serviceaccounts"]
+  verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: zentra-worker
+  name: zentra-app-manager
   namespace: zentra-apps
 subjects:
 - kind: ServiceAccount
@@ -73,5 +81,5 @@ subjects:
   namespace: zentra-agents
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: zentra-worker
+  kind: ClusterRole
+  name: zentra-app-manager

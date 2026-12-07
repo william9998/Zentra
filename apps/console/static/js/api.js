@@ -522,6 +522,8 @@ function viewMcpKey(raw) {
     keyPrefix: raw.key_prefix,
     agentIds: Array.isArray(raw.agent_ids) ? raw.agent_ids : [],
     manageApplications: raw.manage_applications === true,
+    // 管理工具只碰得到這幾個專案；null = 全部。
+    applicationProjects: Array.isArray(raw.application_projects) ? raw.application_projects : null,
     createdAt: toDate(raw.created_at),
     lastUsedAt: toDate(raw.last_used_at),
     revokedAt: toDate(raw.revoked_at),
@@ -538,10 +540,10 @@ export async function listMcpKeys() {
 }
 
 /** POST /v1/mcp-keys —— `plaintext` 只有這一次拿得到。 */
-export async function issueMcpKey(name, agentIds, manageApplications = false) {
-  const raw = await req('/mcp-keys', jsonPost({
-    name, agent_ids: agentIds, manage_applications: manageApplications,
-  }));
+export async function issueMcpKey(name, agentIds, manageApplications = false, applicationProjects = null) {
+  const body = { name, agent_ids: agentIds, manage_applications: manageApplications };
+  if (applicationProjects && applicationProjects.length > 0) body.application_projects = applicationProjects;
+  const raw = await req('/mcp-keys', jsonPost(body));
   return Object.assign(viewMcpKey(raw), { plaintext: raw.key });
 }
 
@@ -551,10 +553,12 @@ export async function setMcpKeyAgents(keyId, agentIds) {
     jsonPut({ agent_ids: agentIds })));
 }
 
-/** PUT /v1/mcp-keys/{id}/permissions —— 開關「管理 Application」，下一次 tools/list 就生效。 */
-export async function setMcpKeyPermissions(keyId, manageApplications) {
-  return viewMcpKey(await req('/mcp-keys/' + encodeURIComponent(keyId) + '/permissions',
-    jsonPut({ manage_applications: manageApplications })));
+/** PUT /v1/mcp-keys/{id}/permissions —— 開關「管理 Application」與限定專案（整份取代；null = 全部專案）。
+ *  下一次 tools/list 就生效。 */
+export async function setMcpKeyPermissions(keyId, manageApplications, applicationProjects = null) {
+  const body = { manage_applications: manageApplications };
+  if (applicationProjects && applicationProjects.length > 0) body.application_projects = applicationProjects;
+  return viewMcpKey(await req('/mcp-keys/' + encodeURIComponent(keyId) + '/permissions', jsonPut(body)));
 }
 
 /** DELETE /v1/mcp-keys/{id} —— 軟撤銷，回 200 帶 revoked_at。 */
@@ -989,6 +993,7 @@ function viewApplication(raw) {
   return {
     applicationId: raw.application_id,
     name: raw.name,
+    project: raw.project || 'default',
     type: raw.type,
     description: raw.description,
     spec: viewAppSpec(raw.spec),
@@ -1069,6 +1074,7 @@ export async function createApplication(values) {
   }
   const body = { name: values.name, type: values.type, spec };
   if (values.description) body.description = values.description;
+  if (values.project) body.project = values.project;
   return viewApplication(await req('/applications', jsonPost(body)));
 }
 
@@ -1361,6 +1367,7 @@ function viewAccessToken(raw) {
     name: raw.name,
     role: raw.role,
     applications: Array.isArray(raw.applications) ? raw.applications : null,
+    projects: Array.isArray(raw.projects) ? raw.projects : null,
     tokenPrefix: raw.token_prefix,
     state: raw.state,
     createdBy: raw.created_by,
@@ -1378,9 +1385,10 @@ export async function listAccessTokens() {
 }
 
 /** POST /v1/access-tokens —— `plaintext` 只有這一次拿得到。 */
-export async function createAccessToken({ name, role, applications, expiresInDays }) {
+export async function createAccessToken({ name, role, applications, projects, expiresInDays }) {
   const body = { name, role };
   if (applications && applications.length > 0) body.applications = applications;
+  if (projects && projects.length > 0) body.projects = projects;
   if (expiresInDays) body.expires_in_days = expiresInDays;
   const raw = await req('/access-tokens', jsonPost(body));
   return Object.assign(viewAccessToken(raw), { plaintext: raw.token });
@@ -1389,6 +1397,51 @@ export async function createAccessToken({ name, role, applications, expiresInDay
 /** DELETE /v1/access-tokens/{id} —— 立即失效，冪等。 */
 export async function revokeAccessToken(tokenId) {
   return viewAccessToken(await req('/access-tokens/' + encodeURIComponent(tokenId), { method: 'DELETE' }));
+}
+
+// ---- Project（specs/application.md〈Project〉）----
+
+function viewProject(raw) {
+  const quota = raw.quota || {};
+  const usage = raw.usage || {};
+  return {
+    projectId: raw.project_id,
+    name: raw.name,
+    description: raw.description,
+    namespace: raw.namespace,
+    // null = 不限。
+    quota: { cpu: quota.cpu ?? null, memory: quota.memory ?? null, applications: quota.applications ?? null },
+    usage: { cpu: usage.cpu || '0', memory: usage.memory || '0', applications: usage.applications || 0 },
+    createdAt: toDate(raw.created_at),
+    updatedAt: toDate(raw.updated_at),
+  };
+}
+
+/** GET /v1/projects —— default 在最前面。只有 admin。 */
+export async function listProjects() {
+  const raw = await req('/projects');
+  return (raw.items || []).map(viewProject);
+}
+
+/** POST /v1/projects —— quota 欄位給 null = 不限；省略整個 quota = 預設上限。 */
+export async function createProject({ name, description, quota }) {
+  const body = { name };
+  if (description) body.description = description;
+  if (quota) body.quota = quota;
+  return viewProject(await req('/projects', jsonPost(body)));
+}
+
+/** PATCH /v1/projects/{name} —— quota 整份取代。 */
+export async function updateProject(name, { description, quota }) {
+  const body = {};
+  if (description !== undefined) body.description = description;
+  if (quota) body.quota = quota;
+  return viewProject(await req('/projects/' + encodeURIComponent(name), jsonPatch(body)));
+}
+
+/** DELETE /v1/projects/{name} —— 只能刪空的專案（還有 Application 回 409）。 */
+export async function deleteProject(name) {
+  await req('/projects/' + encodeURIComponent(name), { method: 'DELETE' });
 }
 
 function viewAuditEvent(raw) {

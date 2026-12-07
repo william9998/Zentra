@@ -353,12 +353,18 @@ class CreateMcpKeyRequest(StrictRequest):
     agent_ids: list[str] = Field(default_factory=list, max_length=200)
     #: 開了，這把 key 多出管理 Application 的工具（部署、回滾…；刪除只能申請）。
     manage_applications: bool = False
+    #: 管理工具只碰得到這幾個專案；省略 = 全部。
+    application_projects: list[Annotated[str, Field(pattern=r"^[a-z]([a-z0-9-]{0,28}[a-z0-9])?$")]] | None = Field(
+        default=None, min_length=1, max_length=50)
 
 
 class SetMcpKeyPermissionsRequest(StrictRequest):
     """這把 key 能不能管理 Application。下一次 `tools/list` 就生效。"""
 
     manage_applications: bool
+    #: 管理工具只碰得到這幾個專案；省略或 null = 全部。
+    application_projects: list[Annotated[str, Field(pattern=r"^[a-z]([a-z0-9-]{0,28}[a-z0-9])?$")]] | None = Field(
+        default=None, min_length=1, max_length=50)
 
 
 class SetMcpKeyAgentsRequest(StrictRequest):
@@ -375,6 +381,8 @@ class McpKeyResponse(BaseModel):
     key_prefix: str
     agent_ids: list[str]
     manage_applications: bool = False
+    #: 管理工具只碰得到這幾個專案；null = 全部。
+    application_projects: list[str] | None = None
     created_at: datetime
     last_used_at: datetime | None = None
     revoked_at: datetime | None = None
@@ -924,6 +932,8 @@ class ApplicationSpec(StrictRequest):
 
 class CreateApplicationRequest(StrictRequest):
     name: str = Field(min_length=1, max_length=30, pattern=APPLICATION_NAME_PATTERN)
+    #: 放在哪個專案。之後不能改。
+    project: str = Field(default="default", min_length=1, max_length=30, pattern=APPLICATION_NAME_PATTERN)
     type: ApplicationType
     description: str | None = Field(default=None, max_length=1000)
     spec: ApplicationSpec = Field(default_factory=ApplicationSpec)
@@ -995,6 +1005,8 @@ class DeploymentResponse(BaseModel):
 class ApplicationResponse(BaseModel):
     application_id: str
     name: str
+    #: 所屬專案的名稱。
+    project: str
     type: ApplicationType
     description: str | None
     spec: dict[str, Any]
@@ -1211,6 +1223,9 @@ class CreateAccessTokenRequest(StrictRequest):
     #: 只能碰這幾個 Application（名稱，必須存在）。省略 = 全部。admin 不能限定。
     applications: list[Annotated[str, Field(pattern=APPLICATION_NAME_PATTERN)]] | None = Field(
         default=None, min_length=1, max_length=50)
+    #: 只能碰這幾個專案裡的 Application（含之後新建的）。和 applications 二選一。
+    projects: list[Annotated[str, Field(pattern=APPLICATION_NAME_PATTERN)]] | None = Field(
+        default=None, min_length=1, max_length=50)
     #: 幾天後失效。省略 = 不過期。
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
 
@@ -1220,6 +1235,7 @@ class AccessTokenResponse(BaseModel):
     name: str
     role: AccessTokenRole
     applications: list[str] | None
+    projects: list[str] | None
     #: 明文的開頭，認 token 用（例 `zt_AbC123`）。
     token_prefix: str
     #: active / revoked / expired
@@ -1263,3 +1279,72 @@ class AuditEventResponse(BaseModel):
 class AuditEventListResponse(BaseModel):
     items: list[AuditEventResponse]
     next_cursor: str | None
+
+
+# ---- Project（specs/application.md〈Project〉）----
+
+#: 新專案沒給上限時的預設值。
+PROJECT_DEFAULT_CPU = "4"
+PROJECT_DEFAULT_MEMORY = "8Gi"
+PROJECT_DEFAULT_APPLICATIONS = 20
+
+
+class ProjectQuota(StrictRequest):
+    """專案的上限。欄位給 null = 不限。"""
+
+    #: 全部 Pod 的 CPU 上限加總，例 `4`、`2500m`。
+    cpu: str | None = PROJECT_DEFAULT_CPU
+    #: 全部 Pod 的記憶體上限加總，例 `8Gi`、`512Mi`。
+    memory: str | None = PROJECT_DEFAULT_MEMORY
+    applications: int | None = Field(default=PROJECT_DEFAULT_APPLICATIONS, ge=1, le=1000)
+
+    @field_validator("cpu")
+    @classmethod
+    def _cpu(cls, value: str | None) -> str | None:
+        if value is not None and not 100 <= cpu_millis(value) <= 256_000:
+            raise ValueError("cpu must be between 100m and 256")
+        return value
+
+    @field_validator("memory")
+    @classmethod
+    def _memory(cls, value: str | None) -> str | None:
+        if value is not None and not 64 <= memory_mib(value) <= 1024 * 1024:
+            raise ValueError("memory must be between 64Mi and 1024Gi")
+        return value
+
+
+class CreateProjectRequest(StrictRequest):
+    name: str = Field(min_length=1, max_length=30, pattern=APPLICATION_NAME_PATTERN)
+    description: str | None = Field(default=None, max_length=1000)
+    #: 省略 = 預設上限（CPU 4、記憶體 8Gi、20 個 Application）。
+    quota: ProjectQuota = Field(default_factory=ProjectQuota)
+
+
+class UpdateProjectRequest(StrictRequest):
+    description: str | None = Field(default=None, max_length=1000)
+    #: 整份取代上限。調低到比現在用量還低也可以：已經在跑的不受影響，之後的部署會被擋。
+    quota: ProjectQuota | None = None
+
+
+class ProjectUsage(BaseModel):
+    """現在算進上限的量：線上版本的 Pod 數 × 每個 Pod 的上限（排程工作算一個 Pod）。"""
+
+    cpu: str
+    memory: str
+    applications: int
+
+
+class ProjectResponse(BaseModel):
+    project_id: str
+    name: str
+    description: str | None
+    #: k3s 裡的 namespace。
+    namespace: str
+    quota: ProjectQuota
+    usage: ProjectUsage
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProjectListResponse(BaseModel):
+    items: list[ProjectResponse]

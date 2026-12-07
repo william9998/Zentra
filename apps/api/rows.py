@@ -204,7 +204,7 @@ class McpKey(RowMixin):
     TABLE: ClassVar[str] = "mcp_keys"
     COLUMNS: ClassVar[tuple[str, ...]] = (
         "id", "name", "key_hash", "key_prefix",
-        "created_at", "last_used_at", "revoked_at", "manage_applications",
+        "created_at", "last_used_at", "revoked_at", "manage_applications", "application_projects",
     )
     id: uuid.UUID
     name: str
@@ -215,6 +215,8 @@ class McpKey(RowMixin):
     revoked_at: datetime | None
     #: 開了才多出管理 Application 的 MCP 工具。
     manage_applications: bool
+    #: 管理工具只碰得到這幾個專案（名稱）；None = 全部。
+    application_projects: list[str] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,7 +309,7 @@ class Application(RowMixin):
     TABLE: ClassVar[str] = "applications"
     COLUMNS: ClassVar[tuple[str, ...]] = (
         "id", "name", "type", "description", "spec", "live_revision_id",
-        "deleting_at", "created_at", "updated_at", "schedule_paused_at",
+        "deleting_at", "created_at", "updated_at", "schedule_paused_at", "project_id",
     )
     id: uuid.UUID
     name: str
@@ -320,6 +322,8 @@ class Application(RowMixin):
     updated_at: datetime
     #: 排程工作暫停排程的時間；null = 沒暫停。手動執行不受影響。
     schedule_paused_at: datetime | None
+    #: 屬於哪個專案（projects）。不能改。
+    project_id: uuid.UUID
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,7 +453,7 @@ class AccessToken(RowMixin):
     TABLE: ClassVar[str] = "access_tokens"
     COLUMNS: ClassVar[tuple[str, ...]] = (
         "id", "name", "role", "applications", "token_hash", "token_prefix",
-        "created_by", "created_at", "expires_at", "last_used_at", "revoked_at",
+        "created_by", "created_at", "expires_at", "last_used_at", "revoked_at", "projects",
     )
     id: uuid.UUID
     name: str
@@ -463,6 +467,30 @@ class AccessToken(RowMixin):
     expires_at: datetime | None
     last_used_at: datetime | None
     revoked_at: datetime | None
+    #: 只能碰這幾個專案（名稱）裡的 Application；None = 不限。和 applications 二選一。
+    projects: list[str] | None
+
+
+@dataclass(frozen=True, slots=True)
+class Project(RowMixin):
+    """Application 的分組（specs/application.md〈Project〉）。"""
+
+    TABLE: ClassVar[str] = "projects"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "name", "description", "namespace", "cpu_millis", "memory_mib", "max_applications",
+        "created_at", "updated_at",
+    )
+    id: uuid.UUID
+    name: str
+    description: str | None
+    #: k3s namespace；None = 平台預設的 APPS_NAMESPACE（default 專案）。
+    namespace: str | None
+    #: 上限；None = 不限。
+    cpu_millis: int | None
+    memory_mib: int | None
+    max_applications: int | None
+    created_at: datetime
+    updated_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,5 +522,5 @@ ALL_ROWS: tuple[type[RowMixin], ...] = (
     AgentContainer, AgentApiKey, AgentSettings, AgentSecret,
     AgentEgressRule, AgentEmailSender, EgressCall,
     Application, ApplicationRevision, ApplicationDeployment, RegistryCredential, ApplicationSecret,
-    ApplicationRun, ApplicationDeleteRequest, AccessToken, AuditEvent,
+    ApplicationRun, ApplicationDeleteRequest, AccessToken, AuditEvent, Project,
 )

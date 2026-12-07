@@ -1,6 +1,7 @@
 """Application 在 k3s 上的樣子（specs/application.md）。只有 worker 用。
 
-一個 Application = 同名的一組 k3s 資源（名稱 `app-<name>`，namespace `zentra-apps`）：
+一個 Application = 同名的一組 k3s 資源（名稱 `app-<name>`，namespace 是它專案的：`default` 專案 `zentra-apps`，
+其他專案 `zentra-apps-<專案名>`，見〈專案〉）：
 
 | 資源 | 用途 |
 |---|---|
@@ -32,6 +33,14 @@ Pod proxy 實際打過 `initialize` / `tools/list`（`apps/sandbox/mcp_probe.py`
 機密每次部署凍結一份：新版失敗退回舊版時，舊版拿回的是**它當時的值**，不是剛換的新值。
 上線結束後只留線上那次部署的一份，其餘刪掉。
 
+## 專案
+
+每個專案一個 namespace。driver 建立時綁一個 namespace，`scoped(ns)` 換成另一個（共用連線）。
+`ensure_namespace` 建好專案 namespace 該有的東西，和 `deploy/k3s/manifests/30-apps.yaml` 給 `zentra-apps` 的一樣：
+Pod Security restricted、worker 的權限（RoleBinding → ClusterRole zentra-app-manager）、
+預設全擋 + 只准入口連進來的網路規則、預設 ServiceAccount 不掛 token；再加上專案上限（ResourceQuota）。
+k3s 的准入規則（35-projects.yaml）限制 worker 只能碰 `zentra-apps-*` 的 namespace。
+
 ## 安全基線（不管使用者怎麼設都一樣）
 
 - 非 root（uid 65534）、拿掉所有 capability、不能提權、seccomp `RuntimeDefault`
@@ -44,6 +53,7 @@ Pod proxy 實際打過 `initialize` / `tools/list`（`apps/sandbox/mcp_probe.py`
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import logging
 import re
@@ -90,6 +100,10 @@ APP_CONTAINER = "app"
 NETGUARD_SECONDS = 60
 #: 連續重啟這麼多次就不等了，直接判失敗（多半是程式一啟動就掛）。
 MAX_RESTARTS_DURING_ROLLOUT = 3
+PROJECT_LABEL = "zentra.io/project"
+QUOTA_NAME = "project-quota"
+APP_MANAGER_ROLE = "zentra-app-manager"
+POD_SECURITY_VERSION = "v1.31"
 
 #: 這些狀態代表容器不會自己好起來。
 _FATAL_WAITING = {
@@ -177,6 +191,97 @@ class K3sAppsDriver:
         self._probe = _host_port(isolation_probe)
         self._netguard_image = netguard_image
         self._deny = [ipaddress.IPv4Network(cidr) for cidr in deny_cidrs]
+        self.rbac = k8s.RbacAuthorizationV1Api(api_client)
+
+    def scoped(self, namespace: str) -> "K3sAppsDriver":
+        """同一組連線，換一個 namespace（專案）。"""
+        if namespace == self.namespace:
+            return self
+        clone = copy.copy(self)
+        clone.namespace = namespace
+        return clone
+
+    # ── 專案的 namespace ───────────────────────────────────────────────
+
+    def ensure_namespace(self, project: str, *, cpu_millis: int | None, memory_mib: int | None,
+                         worker_account: tuple[str, str] = ("zentra-agents", "zentra-worker")) -> None:
+        """建立或更新這個 driver 的 namespace（專案用）。冪等，每次部署前也會跑一次。"""
+        ns = self.namespace
+        labels = {
+            "pod-security.kubernetes.io/enforce": "restricted",
+            "pod-security.kubernetes.io/enforce-version": POD_SECURITY_VERSION,
+            MANAGED_LABEL: "true",
+            PROJECT_LABEL: project,
+        }
+        try:
+            self.core.create_namespace({"apiVersion": "v1", "kind": "Namespace",
+                                        "metadata": {"name": ns, "labels": labels}})
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+            self.core.patch_namespace(ns, {"metadata": {"labels": labels}})
+        account_ns, account = worker_account
+        try:
+            self.rbac.create_namespaced_role_binding(ns, {
+                "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+                "metadata": {"name": APP_MANAGER_ROLE, "namespace": ns, "labels": {MANAGED_LABEL: "true"}},
+                "subjects": [{"kind": "ServiceAccount", "name": account, "namespace": account_ns}],
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                            "name": APP_MANAGER_ROLE},
+            })
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+        # 權限剛綁上，k3s 可能要一下子才生效。
+        for attempt in range(10):
+            try:
+                self._ensure_namespace_contents(project, cpu_millis=cpu_millis, memory_mib=memory_mib)
+                return
+            except ApiException as exc:
+                if exc.status != 403 or attempt == 9:
+                    raise
+                time.sleep(0.5)
+
+    def _ensure_namespace_contents(self, project: str, *, cpu_millis: int | None, memory_mib: int | None) -> None:
+        meta = {"namespace": self.namespace, "labels": {MANAGED_LABEL: "true"}}
+        self._upsert({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+                      "metadata": {**meta, "name": "default-deny"},
+                      "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}},
+                     self.net.create_namespaced_network_policy, self.net.replace_namespaced_network_policy)
+        self._upsert({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+                      "metadata": {**meta, "name": "allow-from-ingress"},
+                      "spec": {"podSelector": {}, "policyTypes": ["Ingress"], "ingress": [{"from": [{
+                          "namespaceSelector": {"matchLabels": {
+                              "kubernetes.io/metadata.name": "zentra-ingress"}}}]}]}},
+                     self.net.create_namespaced_network_policy, self.net.replace_namespaced_network_policy)
+        hard = {}
+        if cpu_millis is not None:
+            hard["limits.cpu"] = f"{cpu_millis}m"
+        if memory_mib is not None:
+            hard["limits.memory"] = f"{memory_mib}Mi"
+        if hard:
+            self._upsert({"apiVersion": "v1", "kind": "ResourceQuota",
+                          "metadata": {**meta, "name": QUOTA_NAME, "labels": {MANAGED_LABEL: "true",
+                                                                              PROJECT_LABEL: project}},
+                          "spec": {"hard": hard}},
+                         self.core.create_namespaced_resource_quota, self.core.replace_namespaced_resource_quota)
+        else:
+            self._delete(self.core.delete_namespaced_resource_quota, QUOTA_NAME)
+        # 預設 ServiceAccount 是 namespace 建好後 k3s 才補的；Pod 本身已經設了不掛 token，這裡是第二道。
+        try:
+            self.core.patch_namespaced_service_account("default", self.namespace,
+                                                       {"automountServiceAccountToken": False})
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    def delete_namespace(self) -> None:
+        """刪掉這個 driver 的 namespace（專案刪除後）。裡面的東西 k3s 一起收。冪等。"""
+        try:
+            self.core.delete_namespace(self.namespace)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
 
     # ── 產生資源 ───────────────────────────────────────────────────────
 
@@ -738,6 +843,12 @@ class K3sAppsDriver:
             status = deployment.status
             wanted = int(deployment.spec.replicas or 0)
             for condition in status.conditions or []:
+                if (condition.type == "ReplicaFailure" and condition.status == "True"
+                        and "exceeded quota" in (condition.message or "")):
+                    # 專案上限擋下來了（api 部署前已經算過，會到這裡多半是上限剛被調低）。
+                    raise RolloutFailed(
+                        "the project's quota does not leave room for the new version: "
+                        f"{condition.message}", stage="ROLLOUT", details={"reason": "PROJECT_QUOTA"})
                 if condition.type == "Progressing" and condition.reason == "ProgressDeadlineExceeded":
                     raise RolloutFailed(
                         f"the new version did not become ready within {timeout_seconds} seconds",

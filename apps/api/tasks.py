@@ -33,6 +33,9 @@ APP_RUN_TASK_NAME = "zentra.app.start_run"
 APP_SCHEDULE_TASK_NAME = "zentra.app.sync_schedule"
 #: 查 k3s 上的實況（狀態、log）。api 同步等結果，所以有逾時。
 APP_INSPECT_TASK_NAME = "zentra.app.inspect"
+#: Project（specs/application.md〈Project〉）：建 / 改 / 收 k3s 的 namespace 與上限。
+PROJECT_SYNC_TASK_NAME = "zentra.project.sync"
+PROJECT_DELETE_TASK_NAME = "zentra.project.delete"
 
 _producer = Celery("zentra-producer", broker=_settings.redis_url, backend=_settings.redis_url)
 _producer.conf.task_routes = {
@@ -47,6 +50,8 @@ _producer.conf.task_routes = {
     APP_INSPECT_TASK_NAME: {"queue": BUILD_QUEUE},
     APP_RUN_TASK_NAME: {"queue": BUILD_QUEUE},
     APP_SCHEDULE_TASK_NAME: {"queue": BUILD_QUEUE},
+    PROJECT_SYNC_TASK_NAME: {"queue": BUILD_QUEUE},
+    PROJECT_DELETE_TASK_NAME: {"queue": BUILD_QUEUE},
 }
 
 
@@ -133,6 +138,16 @@ def dispatch_app_schedule(application_id: str) -> str:
 def dispatch_app_teardown(application_id: str) -> str:
     """請 worker 收掉一個已登記刪除的 Application 的 k3s 資源，再刪 DB 列。"""
     return _producer.send_task(APP_TEARDOWN_TASK_NAME, args=[application_id]).id
+
+
+def dispatch_project_sync(project_id: str) -> str:
+    """請 worker 讓專案的 namespace、權限、網路規則與上限跟上 DB。重送沒關係。"""
+    return _producer.send_task(PROJECT_SYNC_TASK_NAME, args=[project_id]).id
+
+
+def dispatch_project_delete(namespace: str) -> str:
+    """請 worker 刪掉已刪除專案的 namespace（裡面已經沒有 Application）。"""
+    return _producer.send_task(PROJECT_DELETE_TASK_NAME, args=[namespace]).id
 
 
 def inspect_app(app_name: str, kind: str, params: dict, *, timeout: float) -> dict | None:
