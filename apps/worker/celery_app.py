@@ -39,6 +39,7 @@ celery_app.conf.update(
         "zentra.app.start_run": {"queue": "q.build"},
         "zentra.app.sync_schedule": {"queue": "q.build"},
         "zentra.app.sync_runs": {"queue": "q.build"},
+        "zentra.app.measure_volumes": {"queue": "q.build"},
         "zentra.project.sync": {"queue": "q.build"},
         "zentra.project.network": {"queue": "q.build"},
         "zentra.project.delete": {"queue": "q.build"},
@@ -66,6 +67,11 @@ celery_app.conf.update(
             "task": "zentra.app.sync_runs",
             "schedule": 10.0,
             "options": {"queue": "q.build", "expires": 10},
+        },
+        "measure-application-volumes": {
+            "task": "zentra.app.measure_volumes",
+            "schedule": 60.0,
+            "options": {"queue": "q.build", "expires": 60},
         },
         "sweep-application-deployments": {
             "task": "zentra.app.sweep",

@@ -422,6 +422,14 @@ def cmd_apps_get(client: Client, args: argparse.Namespace) -> int:
     if schedule:
         state = "paused" if schedule.get("paused") else f"next {when(schedule.get('next_run_at'))}"
         print(f"schedule:    {schedule.get('schedule') or 'manual only'} ({schedule.get('timezone') or 'UTC'}), {state}")
+    volume = app.get("volume")
+    if volume:
+        used = volume.get("used_bytes")
+        usage = "not measured yet" if used is None else (
+            (f"{used / 2**30:.2f}Gi" if used >= 2**30 else f"{used / 2**20:.1f}Mi")
+            + f" used at {when(volume.get('measured_at'))}"
+            + ("  OVER THE SIZE: delete data or grow it" if volume.get("over") else ""))
+        print(f"volume:      {volume['size']} at {volume.get('mount_path', '/data')}, {usage}")
     if app.get("deleting"):
         print("deleting:    yes")
     request = app.get("delete_request")
@@ -776,8 +784,8 @@ def cmd_tokens_revoke(client: Client, args: argparse.Namespace) -> int:
 
 
 def _quota(args: argparse.Namespace) -> dict[str, Any] | None:
-    """--cpu / --memory / --max-apps；`none` = 不限。都沒給 = None（建立時用預設、修改時不動）。"""
-    given = {"cpu": args.cpu, "memory": args.memory, "applications": args.max_apps}
+    """--cpu / --memory / --max-apps / --storage；`none` = 不限。都沒給 = None（建立時用預設、修改時不動）。"""
+    given = {"cpu": args.cpu, "memory": args.memory, "applications": args.max_apps, "storage": args.storage}
     if all(value is None for value in given.values()):
         return None
     return {key: (None if value == "none" else (int(value) if key == "applications" else value))
@@ -794,6 +802,7 @@ def _show_project(project: dict[str, Any]) -> None:
     print(f"cpu:          {usage['cpu']} of {limit(quota['cpu'])}")
     print(f"memory:       {usage['memory']} of {limit(quota['memory'])}")
     print(f"applications: {usage['applications']} of {limit(quota['applications'])}")
+    print(f"storage:      {usage.get('storage', '0')} of {limit(quota.get('storage'))}")
 
 
 def cmd_projects_list(client: Client, args: argparse.Namespace) -> int:
@@ -804,9 +813,10 @@ def cmd_projects_list(client: Client, args: argparse.Namespace) -> int:
     limit = lambda value: "-" if value is None else value  # noqa: E731
     rows = [[p["name"], f"{p['usage']['cpu']} / {limit(p['quota']['cpu'])}",
              f"{p['usage']['memory']} / {limit(p['quota']['memory'])}",
-             f"{p['usage']['applications']} / {limit(p['quota']['applications'])}", p.get("description")]
+             f"{p['usage']['applications']} / {limit(p['quota']['applications'])}",
+             f"{p['usage'].get('storage', '0')} / {limit(p['quota'].get('storage'))}", p.get("description")]
             for p in data["items"]]
-    table(rows, ["name", "cpu used / max", "memory used / max", "apps / max", "description"])
+    table(rows, ["name", "cpu used / max", "memory used / max", "apps / max", "storage / max", "description"])
     return 0
 
 
@@ -822,8 +832,8 @@ def cmd_projects_create(client: Client, args: argparse.Namespace) -> int:
         body["description"] = args.description
     quota = _quota(args)
     if quota is not None:
-        # 沒給的欄位用平台預設（CPU 4、記憶體 8Gi、20 個）。
-        body["quota"] = {"cpu": "4", "memory": "8Gi", "applications": 20, **quota}
+        # 沒給的欄位用平台預設（CPU 4、記憶體 8Gi、20 個、硬碟 20Gi）。
+        body["quota"] = {"cpu": "4", "memory": "8Gi", "applications": 20, "storage": "20Gi", **quota}
     data = client.request("POST", "/projects", body)
     print_json(data) if args.json else _show_project(data)
     return 0
@@ -839,7 +849,7 @@ def cmd_projects_update(client: Client, args: argparse.Namespace) -> int:
         current = client.request("GET", path)["quota"]
         body["quota"] = {**current, **quota}  # 上限整份取代：沒給的沿用現在的
     if not body:
-        raise CliError("nothing to change: give --description, --cpu, --memory or --max-apps")
+        raise CliError("nothing to change: give --description, --cpu, --memory, --max-apps or --storage")
     data = client.request("PATCH", path, body)
     print_json(data) if args.json else _show_project(data)
     return 0
@@ -1019,13 +1029,14 @@ def build_parser() -> argparse.ArgumentParser:
     quota.add_argument("--cpu", help="total CPU limit of all pods, e.g. 4, 2500m; none = unlimited")
     quota.add_argument("--memory", help="total memory limit of all pods, e.g. 8Gi; none = unlimited")
     quota.add_argument("--max-apps", metavar="N", help="most applications; none = unlimited")
+    quota.add_argument("--storage", help="total size of all application volumes, e.g. 20Gi; none = unlimited")
     p = psub.add_parser("list", parents=[common], help="all projects with usage and quota")
     p.set_defaults(handler=cmd_projects_list)
     p = psub.add_parser("get", parents=[common], help="one project")
     p.add_argument("project")
     p.set_defaults(handler=cmd_projects_get)
     p = psub.add_parser("create", parents=[common, quota],
-                        help="create a project (default quota: 4 CPU, 8Gi, 20 applications)")
+                        help="create a project (default quota: 4 CPU, 8Gi, 20 applications, 20Gi of volumes)")
     p.add_argument("name")
     p.add_argument("--description")
     p.set_defaults(handler=cmd_projects_create)

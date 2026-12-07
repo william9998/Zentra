@@ -51,8 +51,8 @@ zentra logout
 | `zentra tokens create NAME --role read\|deploy\|admin [--app APP]… \| [--project P]… [--expires-days N]` | 發限定權限的 token，**只印這一次**（印到 stdout，說明在 stderr，可直接 `> file`）。`--app` 和 `--project` 二選一；`--project` 包含之後在那個專案新建的 |
 | `zentra tokens list` · `zentra tokens revoke ID` | token 清單（狀態、最後使用時間，沒有 token 本身）· 撤銷，立刻失效 |
 | `zentra projects list` · `zentra projects get P` | 專案：用量 / 上限（CPU、記憶體、Application 數）。admin |
-| `zentra projects create NAME [--cpu C] [--memory M] [--max-apps N] [--description D]` | 建立；沒給的上限用預設（4、8Gi、20），`none` = 不限 |
-| `zentra projects update P [--cpu C] [--memory M] [--max-apps N] [--description D]` | 改上限（沒給的沿用）；調低不影響已經在跑的，之後的部署會被擋 |
+| `zentra projects create NAME [--cpu C] [--memory M] [--max-apps N] [--storage S] [--description D]` | 建立；沒給的上限用預設（4、8Gi、20、硬碟 20Gi），`none` = 不限 |
+| `zentra projects update P [--cpu C] [--memory M] [--max-apps N] [--storage S] [--description D]` | 改上限（沒給的沿用）；調低不影響已經在跑的，之後的部署會被擋 |
 | `zentra projects delete P [--yes]` | 刪空的專案（還有 Application 會被拒絕） |
 | `zentra audit [--app APP] [--actor WHO] [--outcome OK\|DENIED\|FAILED] [--source rest\|mcp]` | 操作紀錄：誰在什麼時候改了什麼，新的在前、90 天 |
 

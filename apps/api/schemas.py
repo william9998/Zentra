@@ -813,6 +813,34 @@ class EgressAllowRule(StrictRequest):
         return sorted(set(value))
 
 
+#: Application 硬碟的大小範圍（GiB）。
+VOLUME_MIN_GIB = 1
+VOLUME_MAX_GIB = 20
+_GIB = re.compile(r"^([1-9][0-9]{0,3})Gi$")
+
+
+def volume_gib(value: str) -> int:
+    match = _GIB.match(value)
+    if not match:
+        raise ValueError("size must be whole gibibytes such as 1Gi or 5Gi")
+    return int(match.group(1))
+
+
+class VolumeSpec(StrictRequest):
+    """Application 的硬碟（specs/application.md〈硬碟〉）：掛在 `/data`，換版、回滾、重啟都留著。"""
+
+    #: 大小，整數 GiB，例 `5Gi`。之後可以加大；縮小要現在的實際用量放得下。
+    size: str
+
+    @field_validator("size")
+    @classmethod
+    def _size(cls, value: str) -> str:
+        gib = volume_gib(value)
+        if not VOLUME_MIN_GIB <= gib <= VOLUME_MAX_GIB:
+            raise ValueError(f"size must be between {VOLUME_MIN_GIB}Gi and {VOLUME_MAX_GIB}Gi")
+        return value
+
+
 #: k3s CronJob 認得的縮寫。
 _CRON_MACROS = {"@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"}
 #: 排程工作的欄位以外、只有服務才用的 spec 欄位（排程工作不能設）。
@@ -901,6 +929,8 @@ class ApplicationSpec(StrictRequest):
     #: 但會有幾秒新舊同時在跑）；`stop_first` = 先停舊的再起新的（保證同時只有一份，中間會停幾秒，
     #: 新版失敗時舊版要重新起來）。省略 = `start_first`。
     rollout: Literal["start_first", "stop_first"] | None = None
+    #: 硬碟（掛在 `/data`）。省略 = 沒有。加上之後不能拿掉（刪 Application 才會刪），且 `replicas` 必須是 1。
+    volume: VolumeSpec | None = None
 
     @field_validator("env")
     @classmethod
@@ -1033,8 +1063,23 @@ class ApplicationResponse(BaseModel):
     deleting: bool
     #: AI 送來、還在等人處理的刪除申請。沒有是 null。
     delete_request: "DeleteRequestResponse | None" = None
+    #: 硬碟。沒有是 null。
+    volume: "ApplicationVolumeResponse | None" = None
     created_at: datetime
     updated_at: datetime
+
+
+class ApplicationVolumeResponse(BaseModel):
+    """Application 的硬碟。大小是平台記帳用的，k3s 不會硬擋寫超過（specs/application.md〈硬碟〉）。"""
+
+    #: 掛在容器的哪裡。
+    mount_path: str = "/data"
+    size: str
+    #: 最近一次量到的實際用量；還沒量到是 null。
+    used_bytes: int | None = None
+    measured_at: datetime | None = None
+    #: 實際用量超過大小。
+    over: bool = False
 
 
 class DeleteRequestResponse(BaseModel):
@@ -1351,6 +1396,7 @@ class AuditEventListResponse(BaseModel):
 PROJECT_DEFAULT_CPU = "4"
 PROJECT_DEFAULT_MEMORY = "8Gi"
 PROJECT_DEFAULT_APPLICATIONS = 20
+PROJECT_DEFAULT_STORAGE = "20Gi"
 
 
 class ProjectQuota(StrictRequest):
@@ -1361,6 +1407,8 @@ class ProjectQuota(StrictRequest):
     #: 全部 Pod 的記憶體上限加總，例 `8Gi`、`512Mi`。
     memory: str | None = PROJECT_DEFAULT_MEMORY
     applications: int | None = Field(default=PROJECT_DEFAULT_APPLICATIONS, ge=1, le=1000)
+    #: 全部 Application 硬碟大小加總，例 `20Gi`。
+    storage: str | None = PROJECT_DEFAULT_STORAGE
 
     @field_validator("cpu")
     @classmethod
@@ -1376,11 +1424,18 @@ class ProjectQuota(StrictRequest):
             raise ValueError("memory must be between 64Mi and 1024Gi")
         return value
 
+    @field_validator("storage")
+    @classmethod
+    def _storage(cls, value: str | None) -> str | None:
+        if value is not None:
+            volume_gib(value)
+        return value
+
 
 class CreateProjectRequest(StrictRequest):
     name: str = Field(min_length=1, max_length=30, pattern=APPLICATION_NAME_PATTERN)
     description: str | None = Field(default=None, max_length=1000)
-    #: 省略 = 預設上限（CPU 4、記憶體 8Gi、20 個 Application）。
+    #: 省略 = 預設上限（CPU 4、記憶體 8Gi、20 個 Application、硬碟 20Gi）。
     quota: ProjectQuota = Field(default_factory=ProjectQuota)
 
 
@@ -1396,6 +1451,8 @@ class ProjectUsage(BaseModel):
     cpu: str
     memory: str
     applications: int
+    #: 硬碟大小加總（申請的大小，不是實際用量）。
+    storage: str = "0"
 
 
 class ProjectResponse(BaseModel):

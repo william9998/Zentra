@@ -63,6 +63,10 @@ rules:
 - apiGroups: ["networking.k8s.io"]
   resources: ["ingresses", "networkpolicies"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+# 硬碟（spec.volume）：每個有硬碟的 Application 一個 PVC `app-<name>-data`。
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims"]
+  verbs: ["get", "list", "create", "delete"]
 # 專案的上限（ResourceQuota `project-quota`）；新 namespace 的預設 ServiceAccount 關掉自動掛 token。
 - apiGroups: [""]
   resources: ["resourcequotas"]

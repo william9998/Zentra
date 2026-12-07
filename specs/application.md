@@ -5,7 +5,7 @@ Agent（`specs/agent.md`）是「平台收請求、容器來拿工作」。Appli
 背景工作（`worker`）一直跑、但不聽 port、沒有網址，例如處理佇列、聊天機器人（見〈背景工作〉）。
 不需要 Zentra SDK，任何語言、任何框架都可以。只跑在 k3s（`deploy/k3s/README.md`），Docker 模式沒有 Application。
 
-範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· `examples/hello-cronjob/`（排程工作）· `examples/hello-worker/`（背景工作）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow，用 `zentra` CLI）· 指令工具：`packages/cli/`（見〈CLI 與 CI〉）。
+範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· `examples/hello-cronjob/`（排程工作）· `examples/hello-worker/`（背景工作）· `examples/hello-volume/`（有硬碟：計數存在 `/data` 的 SQLite）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow，用 `zentra` CLI）· 指令工具：`packages/cli/`（見〈CLI 與 CI〉）。
 Console：`/console/applications`（清單、專案篩選、建立、私有 registry）· `/console/applications/{name}`（部署、紀錄與失敗原因、版本與回滾、執行狀況、log、機密、設定、刪除；排程工作另有執行紀錄、立刻跑、重跑、暫停排程）。
 
 程式：REST `apps/api/routers/applications.py` · `apps/api/routers/projects.py` · 邏輯 `apps/api/services/applications.py` · 專案與上限 `apps/api/services/projects.py` · 加密 `apps/api/services/apps_vault.py` · 部署任務 `apps/worker/tasks/applications.py` · k3s 資源 `apps/sandbox/drivers/k3s_apps.py`。
@@ -16,7 +16,7 @@ Console：`/console/applications`（清單、專案篩選、建立、私有 regi
 |---|---|
 | port | 聽 `spec.port`（預設 8080，≥ 1024），`0.0.0.0` |
 | 身分 | 能以 uid/gid `65534` 執行（平台一律這樣跑，image 的 `USER` 會被蓋掉） |
-| 檔案系統 | 根目錄唯讀，只有 `/tmp` 可寫（256 MiB） |
+| 檔案系統 | 根目錄唯讀，只有 `/tmp` 可寫（256 MiB，重啟就清空）；要留資料用硬碟（`spec.volume`，掛在 `/data`，見〈硬碟〉） |
 | 健康檢查 | 有 `spec.health_path` 就打它（2xx = 好），沒有就只看 port 有沒有在聽 |
 | 啟動 | 120 秒內要通過健康檢查 |
 | 關閉 | 收到 `SIGTERM` 後 30 秒內結束（平台先等 5 秒才送 `SIGTERM`，讓入口先停止送新請求） |
@@ -52,11 +52,12 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 | 名稱與網址 | Application 名稱仍然**全平台唯一**，網址不變（`<name>.<APPS_DOMAIN>`），不帶專案 |
 | 刪除 | 只能刪空的專案（還有 Application → `409 VERSION_CONFLICT`，`details.applications`）；刪掉後 worker 收掉 namespace（k3s 要幾秒才收完；這段時間內同名專案再建回來，第一次部署會等舊的收完再建，最多 180 秒）|
 
-**上限**（`quota`，欄位給 `null` = 不限；新專案沒給 = CPU `4`、記憶體 `8Gi`、20 個 Application）：
+**上限**（`quota`，欄位給 `null` = 不限；新專案沒給 = CPU `4`、記憶體 `8Gi`、20 個 Application、硬碟 `20Gi`）：
 
 - `cpu` / `memory`：全部 Pod 的**上限**加總（不是實際用量）。每個 Pod 算 `max(spec.resources, netguard 的 100m / 16Mi)`；服務、背景工作 = 線上版本 × `replicas`；排程工作 = 1 個 Pod（同時只跑一個）。
 - 換版時新舊版會短暫同時跑：算的是**尖峰** = max(舊版全部 + 一個新 Pod, 新版全部)。背景工作 `stop_first`、排程工作、第一次部署只算新版。
 - `applications`：Application 數（含刪除中的）。
+- `storage`：全部 Application 的硬碟大小加總（申請的大小，不是實際用量；含刪除中的）。整數 GiB，例 `20Gi`。`default` 專案不限；加這個上限之前就有的其他專案是 `20Gi`（migration 0024）。只在硬碟**加大或新增**時檢查，超過 `422`，`details.resource = "storage"`。k3s 那邊不再擋一次（見〈硬碟〉）。
 - **部署 / 回滾前就算好**，超過當場 `422 VALIDATION_ERROR`，`details = {reason: "PROJECT_QUOTA", resource: "cpu" | "memory" | "applications", limit, in_use, needed}`，訊息寫明差多少。同一個專案的部署請求一個一個算（鎖專案列），不會兩個各自沒超、加起來超過。
 - k3s 再擋一次（namespace 的 ResourceQuota `project-quota`）。上限剛被調低、平台還沒算到時，Pod 建不出來 → 部署 `FAILED`，stage `ROLLOUT`，`details.reason = "PROJECT_QUOTA"`，退回舊版。
 - 調低到比現在用量還低也可以：已經在跑的不受影響，之後的部署會被擋。
@@ -94,7 +95,8 @@ worker 能建 namespace 與綁權限，但 k3s 的准入規則（`deploy/k3s/man
 | `callers` | `[]` | 同專案裡哪些 Application 可以呼叫它（`["*"]` = 整個專案），見〈專案內互連〉。只有服務類型有 |
 | `egress` | `[]` | 允許連出的 IPv4 網段，≤ 20 條；`ports` 空 = 所有 port。有任何一條就同時開 DNS |
 | `job` | 排程工作才有 | 見〈排程工作〉。其他類型帶了 `422` |
-| `rollout` | 背景工作才有，`start_first` | 見〈背景工作〉。其他類型帶了 `422` |
+| `rollout` | 背景工作才有，`start_first` | 見〈背景工作〉。其他類型帶了 `422`。有硬碟時預設 `stop_first`，寫 `start_first` 會 `422` |
+| `volume` | null | 硬碟 `{"size": "5Gi"}`，整數 GiB、`1Gi`–`20Gi`，掛在 `/data`。見〈硬碟〉。沒設不會存進 spec |
 
 各類型用不到的欄位：明寫了 `422`，沒寫就不存。
 - 排程工作不用 `port`、`health_path`、`mcp_path`、`replicas`、`expose`、`callers`、`rollout`。
@@ -144,6 +146,43 @@ image 放在哪個 registry 都可以：Docker Hub、GHCR、ECR、Harbor、內�
 | `PUT` | `/v1/applications/{app}/secrets/{name}` | `200` | `{value}`；建立或換值 |
 | `DELETE` | `/v1/applications/{app}/secrets/{name}` | `204` | 被 spec 引用 `409`，不存在 `404` |
 
+## 硬碟
+
+`/tmp` 重啟就清空。要留資料（SQLite、上傳的檔、機器人的紀錄）就在 spec 加 `"volume": {"size": "5Gi"}`：容器裡多一個 `/data`（uid 65534 可寫）。服務、背景工作、排程工作都可以用。
+
+| | 規則 |
+|---|---|
+| 屬於誰 | Application，不屬於某個版本。重啟、換版、回滾都留著；**刪掉 Application 才會一起刪**（資料也清掉） |
+| 什麼時候建 | 第一次帶 `volume` 的部署。那是 Application 的**第一次**部署且失敗了，硬碟跟其他資源一起收掉 |
+| 拿掉 | 不行。部署時明寫的 spec 沒有 `volume` → `422`（`details.current_size`），避免手滑把資料刪了。只帶 image 的部署（不帶 spec）會自動沿用現在的硬碟 |
+| 回滾 | 回到沒有硬碟、或大小不同的版本：硬碟照樣掛，大小不變 |
+| 份數 | 只能 1 份：`replicas` 必須是 1（`422`），回滾到 `replicas` > 1 的版本也擋。兩份同時寫同一顆硬碟容易把資料寫壞 |
+| 換版 | **先停舊的、再起新的**（k3s `Recreate`），同時只有一份在寫。所以每次部署會中斷：舊版結束的時間 + 新版啟動到通過健康檢查的時間（實測約 5 秒）。程式要在收到 `SIGTERM` 後馬上結束，不然平台要等滿 30 秒才強制結束，這 30 秒也算在中斷裡 |
+| 加大 | 部署時把 `size` 改大；要在專案的 `storage` 上限內 |
+| 縮小 | 可以，但**最近 30 分鐘內量到的實際用量**要小於新的大小；量不到、或放不下 → `422`（訊息寫現在用了多少） |
+
+**大小只是記帳，不是硬性限制。** 硬碟用 k3s 內建的 local-path（資料放在節點的 `/var/lib/rancher/k3s/storage/`），它不會擋住寫超過的程式，也不能改大小。所以：
+
+- 平台自己記大小（`applications.volume_gib`）、算進專案上限；k3s 上的 PVC 維持建立時的大小，之後加大縮小都不動它。
+- 實際用量：`zentra-storage` namespace 的 disk-meter 每 5 分鐘 `du` 一次每顆硬碟（`deploy/k3s/manifests/60-storage.yaml`），worker 每分鐘把結果寫回 DB。`GET /v1/applications/{app}` 的 `volume`：
+
+```json
+{ "mount_path": "/data", "size": "5Gi", "used_bytes": 314585088, "measured_at": "…", "over": false }
+```
+
+- `over = true`（用量超過大小）時 Console 標紅；平台**不會**自動刪資料或停掉 Application。
+- 一直寫下去會寫滿整台機器的硬碟，所有 Application 一起受影響。這是單機的限制，要硬性擋住得換別的儲存方式。
+- 備份還沒做（P3 之後的安裝 / 升級 / 備份）：VM 整台刪掉，硬碟裡的資料就沒了。
+
+實測（2026-12-08，`examples/hello-volume`：計數存在 `/data` 的 SQLite）：
+- 部署、換版、刪掉 Pod 重建、回滾：計數都接著往上加。
+- 換版中斷：程式不處理 `SIGTERM` 約 36 秒；處理了約 5 秒（每 0.5 秒打一次健康檢查量的）。
+- 寫 300 MB → 量到 `314585088`；寫 2.1 GB 到 2Gi 的硬碟 → `over: true`；這時縮小到 1Gi → `422`（用了 2.05Gi）；刪掉資料、重新量過之後縮小成功，資料還在。
+- 有硬碟又設 `replicas: 2`、明寫 spec 拿掉 `volume`、超過專案的 `storage`、背景工作寫 `start_first`：都 `422`，訊息寫明原因。
+- 背景工作加硬碟後回滾到沒有硬碟的版本：硬碟照樣掛著；之後只帶 image 的部署沿用硬碟、換版方式是 `stop_first`。
+- 排程工作：兩次手動執行讀寫同一個檔，第二次讀到第一次寫的。
+- 刪掉 Application：PVC 與節點上的資料目錄都不見了。
+
 ## 回滾
 
 `POST /v1/applications/{app}/rollback {"revision": N}` → `202` + 一筆新的部署，和一般部署走同一套流程（新的先起來、通過健康檢查才換；失敗留在原本的版本）。
@@ -151,6 +190,7 @@ image 放在哪個 registry 都可以：Docker Hub、GHCR、ECR、Harbor、內�
 - 不帶 `revision`（或不帶 body）= 目前線上版本之前、最近一次上線成功的版本；沒有 → `422`。版本不存在 → `404`。
 - 不重問 registry：revision 本來就用 digest 記著 image。成功後那個版本的 spec 成為 Application 的 spec（和一般部署一樣）。
 - 機密用**現在的值**（換過值的話，不會回到當時的值）。
+- 硬碟照舊（見〈硬碟〉）：大小不變，不會因為那個版本沒有硬碟就拿掉。
 - 部署紀錄裡 `requested_image` 是 `null`（不是呼叫端送 image 來的）。可帶 `Idempotency-Key`，規則同部署。
 
 ## 狀態與 log

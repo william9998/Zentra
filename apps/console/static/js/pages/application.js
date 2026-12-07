@@ -10,7 +10,7 @@ import { mount as mountRuns } from '../components/app-runs-card.js';
 import { mount as mountRuntime } from '../components/app-runtime-card.js';
 import { mount as mountSecrets } from '../components/app-secrets-card.js';
 import { mount as mountSettings } from '../components/app-settings-card.js';
-import { createErrorBox, el, formatDateTime } from '../dom.js';
+import { createErrorBox, el, formatBytes, formatDateTime } from '../dom.js';
 import { mount as mountShell } from '../shell.js';
 
 const PAGE = `
@@ -27,6 +27,10 @@ const PAGE = `
         <div class="meta-item"><span class="meta-label" data-endpoint-label>網址</span><span class="meta-value" data-endpoint></span></div>
         <div class="meta-item"><span class="meta-label">線上版本</span><span class="meta-value mono" data-live></span></div>
         <div class="meta-item"><span class="meta-label">類型</span><span class="meta-value" data-type></span></div>
+        <div class="meta-item" data-volume-item hidden>
+          <span class="meta-label">硬碟</span>
+          <span class="meta-value"><span data-volume></span><span class="field-error" data-volume-over hidden></span><span class="text-xs text-secondary" data-volume-note></span></span>
+        </div>
         <div class="meta-item" data-internal-item hidden>
           <span class="meta-label">專案內網址</span>
           <span class="meta-value"><code class="mono text-break" data-internal></code><span class="text-xs text-secondary" data-callers></span></span>
@@ -105,6 +109,17 @@ async function main() {
       q('[data-callers]').textContent = callers.includes('*') ? '　整個專案都可以呼叫'
         : callers.length > 0 ? '　只有 ' + callers.join('、') + ' 可以呼叫'
           : '　沒有開放給其他 app（spec.callers）';
+    }
+    // 硬碟（specs/application.md〈硬碟〉）：大小是記帳用的，寫超過不會被擋，所以超過要標出來。
+    const volume = app.volume;
+    q('[data-volume-item]').hidden = !volume;
+    if (volume) {
+      q('[data-volume]').textContent = volume.size + '，掛在 ' + volume.mountPath;
+      q('[data-volume-over]').hidden = !volume.over;
+      q('[data-volume-over]').textContent = volume.over ? '　已超過大小：請刪資料或加大' : '';
+      q('[data-volume-note]').textContent = volume.usedBytes === null
+        ? '　用量還沒量到（每 5 分鐘量一次）'
+        : '　用了 ' + formatBytes(volume.usedBytes) + '（' + formatDateTime(volume.measuredAt) + ' 量的）';
     }
     q('[data-overview]').hidden = false;
   };

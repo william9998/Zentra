@@ -30,6 +30,7 @@ from apps.api.schemas import (
     APPLICATION_MAX_SECRETS,
     APPLICATION_SECRET_NAME_PATTERN,
     ApplicationResponse,
+    ApplicationVolumeResponse,
     NO_PORT_SPEC_FIELDS,
     SERVICE_ONLY_SPEC_FIELDS,
     ApplicationRevisionResponse,
@@ -43,6 +44,7 @@ from apps.api.schemas import (
     DeploymentResponse,
     UpdateApplicationRequest,
     parse_image_ref,
+    volume_gib,
 )
 from apps.api.services import apps_vault, pagination
 
@@ -107,8 +109,20 @@ def check_spec(spec: ApplicationSpec, app_type: str) -> dict[str, Any]:
     - 排程工作（cronjob）：沒有 port、健康檢查、網址、副本數；`job` 省略 = 全用預設。
     - 背景工作（worker）：沒有 port、健康檢查、網址；`rollout` 省略 = `start_first`。
     - 服務：不能有 `job`、`rollout`。
+    - 有硬碟（`volume`）：`replicas` 必須是 1；背景工作換版一律先停舊的（`stop_first`）。
     """
     kind = ApplicationType(app_type)
+    if spec.volume is not None:
+        if spec.replicas != 1:
+            raise ZentraError(
+                ErrorCode.VALIDATION_ERROR,
+                "an application with a volume runs as a single copy (replicas must be 1): two copies writing "
+                "the same disk can corrupt the data", 422, details={"field": "spec.replicas"})
+        if kind.is_worker and spec.rollout == "start_first":
+            raise ZentraError(
+                ErrorCode.VALIDATION_ERROR,
+                "an application with a volume stops the old version before starting the new one; "
+                "use rollout stop_first (or leave it out)", 422, details={"field": "spec.rollout"})
     if kind.is_job:
         _reject(spec, (*SERVICE_ONLY_SPEC_FIELDS, "rollout"),
                 f"a {app_type} has no port or URL and runs to completion (set spec.job for its schedule)")
@@ -120,7 +134,7 @@ def check_spec(spec: ApplicationSpec, app_type: str) -> dict[str, Any]:
                 "kept running for 10 seconds")
         _reject(spec, ("job",), "a worker runs all the time; use a cronjob application for a schedule")
         if spec.rollout is None:
-            spec = spec.model_copy(update={"rollout": "start_first"})
+            spec = spec.model_copy(update={"rollout": "stop_first" if spec.volume else "start_first"})
     else:
         _reject(spec, ("job",), f"only cronjob applications have a schedule, not {app_type}")
         _reject(spec, ("rollout",), f"only worker applications choose a rollout, not {app_type}")
@@ -153,7 +167,7 @@ def spec_dict(spec: ApplicationSpec) -> dict[str, Any]:
     """要存、要算雜湊的 spec。`mcp_path` 沒設就不放這個鍵：加這個欄位之前存的 spec 雜湊不變，
     同 image 重新部署不會多出一個版本，舊的 Idempotency-Key 也照樣對得上。"""
     stored = spec.model_dump(mode="json")
-    for optional in ("mcp_path", "job", "rollout"):  # 沒設就不放（理由同上；job、rollout 只有特定類型有）
+    for optional in ("mcp_path", "job", "rollout", "volume"):  # 沒設就不放（理由同上；job、rollout 只有特定類型有）
         if stored.get(optional) is None:
             stored.pop(optional, None)
     if not stored.get("callers"):  # 空的不放：加這個欄位之前存的 spec 雜湊不變
@@ -244,7 +258,16 @@ async def application_view(conn: asyncpg.Connection, app: Application) -> Applic
         live_revision=revision_view(live) if live is not None else None,
         latest_deployment=latest, schedule=schedule_view(app, live), deleting=app.deleting_at is not None,
         delete_request=await pending_delete_request_view(conn, app),
+        volume=volume_view(app),
         created_at=app.created_at, updated_at=app.updated_at)
+
+
+def volume_view(app: Application) -> ApplicationVolumeResponse | None:
+    if app.volume_gib is None:
+        return None
+    used = app.volume_used_bytes
+    return ApplicationVolumeResponse(size=f"{app.volume_gib}Gi", used_bytes=used, measured_at=app.volume_measured_at,
+                                     over=used is not None and used > app.volume_gib * GIB)
 
 
 # ── 刪除申請（AI 只能申請，人同意才刪；流程在 services/app_delete_requests.py）──────
@@ -472,6 +495,12 @@ async def create_deployment(
     # 帶了 spec 只用在這一次；成功上線後 worker 才把它存成 Application 的 spec。
     # 失敗的設定不留下來 —— 否則 CI 之後只帶 image 的部署會一直沿用壞掉的設定（實測踩過）。
     effective = check_spec(spec, app.type) if spec is not None else app.spec
+    if spec is None and app.volume_gib is not None and not effective.get("volume"):
+        # 只帶 image 的部署（CI 常見）：回滾到加硬碟之前的版本後，Application 的 spec 裡沒有 volume，
+        # 但硬碟還在。沿用現在的硬碟，不要當成「拿掉硬碟」擋下來。明寫 spec 沒帶 volume 才擋。
+        effective = {**effective, "volume": {"size": f"{app.volume_gib}Gi"}}
+        if ApplicationType(app.type).is_worker:
+            effective["rollout"] = "stop_first"  # 有硬碟的一律先停舊的（driver 也會這樣做，spec 寫清楚）
     if spec is not None:
         await check_callers(conn, app.project_id, app.name, effective)
 
@@ -502,7 +531,12 @@ async def _insert_deployment(
 ) -> ApplicationDeployment:
     from apps.api.services import projects
 
-    await projects.check_deploy(conn, app, revision.spec)  # 專案上限：會超過就不登記
+    volume = await _volume_after(app, revision.spec, rollback=requested_image is None)
+    await projects.check_deploy(conn, app, revision.spec, volume_gib=volume)  # 專案上限：會超過就不登記
+    if volume != app.volume_gib:
+        # 送出部署時就記下新的大小（只是記帳；k3s 那邊的硬碟不用跟著改，見 specs/application.md〈硬碟〉）。
+        await conn.execute("UPDATE applications SET volume_gib = $2, updated_at = now() WHERE id = $1",
+                           app.id, volume)
     rec = await conn.fetchrow(
         "INSERT INTO application_deployments "
         "(id, application_id, revision_id, status, idempotency_key, request_hash, actor, requested_image) "
@@ -510,6 +544,57 @@ async def _insert_deployment(
         uuid7(), app.id, revision.id, DeploymentStatus.PENDING.value, idempotency_key, hashed, actor,
         requested_image)
     return ApplicationDeployment.from_row(rec)
+
+
+GIB = 1024 ** 3
+#: 縮小硬碟時，實際用量要是這麼久以內量到的才算數（worker 每 5 分鐘量一次）。
+VOLUME_MEASURE_FRESH_SECONDS = 30 * 60
+
+
+def _gib_text(size_bytes: int) -> str:
+    return f"{size_bytes / GIB:.2f}Gi"
+
+
+async def _volume_after(app: Application, spec: dict[str, Any], *, rollback: bool) -> int | None:
+    """這次部署之後硬碟多大（GiB）；None = 沒有硬碟。硬碟屬於 Application，不屬於版本：
+
+    - 已經有硬碟：部署的 spec 不能拿掉它；回滾到沒有硬碟、或大小不同的版本，硬碟照舊（大小不變）。
+    - 縮小：最近量到的實際用量要放得下；量不到就擋（加大照常）。
+    - 有硬碟就只能跑一份：回滾到 `replicas` > 1 的版本也擋。
+    """
+    current = app.volume_gib
+    requested = volume_gib(spec["volume"]["size"]) if spec.get("volume") else None
+    if rollback and current is not None:
+        after = current
+    elif current is not None and requested is None:
+        raise ZentraError(
+            ErrorCode.VALIDATION_ERROR,
+            f"{app.name} has a {current}Gi volume; it cannot be removed from the spec (its data would be lost). "
+            f"Keep spec.volume, or delete the application to delete the volume", 422,
+            details={"field": "spec.volume", "current_size": f"{current}Gi"})
+    else:
+        after = requested
+    if after is not None and int(spec.get("replicas") or 1) > 1:
+        raise ZentraError(
+            ErrorCode.VALIDATION_ERROR,
+            f"{app.name} has a volume, so it runs as a single copy; this version has replicas "
+            f"{spec.get('replicas')}", 422, details={"field": "spec.replicas"})
+    if current is not None and after is not None and after < current:
+        used, measured = app.volume_used_bytes, app.volume_measured_at
+        fresh = measured is not None and (datetime.now(UTC) - measured).total_seconds() <= VOLUME_MEASURE_FRESH_SECONDS
+        if used is None or not fresh:
+            raise ZentraError(
+                ErrorCode.VALIDATION_ERROR,
+                f"cannot shrink the volume from {current}Gi to {after}Gi: its current usage has not been measured "
+                "in the last 30 minutes (it is measured every 5 minutes after the application is running)", 422,
+                details={"field": "spec.volume.size", "current_size": f"{current}Gi", "used": None})
+        if used >= after * GIB:
+            raise ZentraError(
+                ErrorCode.VALIDATION_ERROR,
+                f"cannot shrink the volume to {after}Gi: {_gib_text(used)} is in use (measured "
+                f"{measured.isoformat(timespec='seconds')}). Delete data first or choose a larger size", 422,
+                details={"field": "spec.volume.size", "current_size": f"{current}Gi", "used": _gib_text(used)})
+    return after
 
 
 def rollback_hash(revision: int | None) -> str:
