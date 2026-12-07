@@ -4,6 +4,7 @@
 // 選中狀態由 location.pathname 判斷（startsWith），**沒有前端路由器**：
 // 網址由 api 的 FileResponse 路由給出（§6.3 規則 4）。
 
+import { getSession } from './api.js';
 import { el } from './dom.js';
 
 const SIDEBAR_KEY = 'zentra.console.sidebar';   // 只存 UI 偏好，永遠不存憑證（§6.4）
@@ -21,7 +22,7 @@ const FRAME = `
       <span>Zentra</span>
     </div>
     <nav class="nav" aria-label="主要導覽">
-      <a class="nav-item" href="/console/agents" data-nav="/console/agents">
+      <a class="nav-item" href="/console/agents" data-nav="/console/agents" data-admin-only>
         <svg class="icon icon-lg" aria-hidden="true"><use href="/console/static/icons.svg#i-box"/></svg>
         <span>Agents</span>
       </a>
@@ -29,15 +30,15 @@ const FRAME = `
         <svg class="icon icon-lg" aria-hidden="true"><use href="/console/static/icons.svg#i-globe"/></svg>
         <span>Applications</span>
       </a>
-      <a class="nav-item" href="/console/mcp" data-nav="/console/mcp">
+      <a class="nav-item" href="/console/mcp" data-nav="/console/mcp" data-admin-only>
         <svg class="icon icon-lg" aria-hidden="true"><use href="/console/static/icons.svg#i-plug"/></svg>
         <span>MCP</span>
       </a>
-      <a class="nav-item" href="/console/access" data-nav="/console/access">
+      <a class="nav-item" href="/console/access" data-nav="/console/access" data-admin-only>
         <svg class="icon icon-lg" aria-hidden="true"><use href="/console/static/icons.svg#i-shield"/></svg>
         <span>存取</span>
       </a>
-      <a class="nav-item" href="/console/runs" data-nav="/console/runs">
+      <a class="nav-item" href="/console/runs" data-nav="/console/runs" data-admin-only>
         <svg class="icon icon-lg" aria-hidden="true"><use href="/console/static/icons.svg#i-activity"/></svg>
         <span>Runs</span>
       </a>
@@ -50,12 +51,43 @@ const FRAME = `
         <span class="visually-hidden">切換側欄</span>
       </button>
       <nav class="breadcrumb" aria-label="麵包屑"></nav>
+      <a class="btn-ghost btn-sm shell-account" href="/console/account" data-shell-account hidden></a>
       <button type="button" class="btn-ghost btn-sm shell-theme" data-shell-theme>
         <svg class="icon icon-md" aria-hidden="true"><use data-shell-theme-icon href="/console/static/icons.svg#i-sun"/></svg>
       </button>
     </header>
   </div>
 `;
+
+// 只有管理者能用的頁面（API 那邊本來就擋，這裡只是不讓一般使用者看到一堆「沒有權限」）。
+const ADMIN_PAGES = ['/console/agents', '/console/mcp', '/console/access', '/console/runs'];
+
+/**
+ * 依登入的人調整外框：右上角顯示是誰（點了到「我的帳號」）；一般使用者藏起管理者才能用的頁面，
+ * 直接打開那些網址就帶去 Applications。查不到就什麼都不改（API 自己會擋、401 會導去登入）。
+ */
+async function applySession(shell) {
+  let session;
+  try {
+    session = await getSession();
+  } catch (_) {
+    return;
+  }
+  const account = shell.querySelector('[data-shell-account]');
+  if (session.user) {
+    account.textContent = session.user.name;   // textContent，名字來自使用者輸入
+    account.title = session.user.email + (session.user.isAdmin ? '（管理者）' : '');
+    account.hidden = false;
+  } else if (session.authRequired && session.authenticated) {
+    account.textContent = '管理者 token';
+    account.hidden = false;
+  }
+  if (session.access !== 'user') return;
+  for (const link of shell.querySelectorAll('[data-admin-only]')) link.hidden = true;
+  if (ADMIN_PAGES.some((page) => location.pathname.startsWith(page))) {
+    location.replace('/console/applications');
+  }
+}
 
 /**
  * mount(document.body, { breadcrumb: [{ text, href? }, …] })
@@ -168,6 +200,7 @@ export function mount(root, props = {}) {
 
   markActive();
   setBreadcrumb(props.breadcrumb);
+  applySession(shell);
 
   return {
     setBreadcrumb,

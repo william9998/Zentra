@@ -101,6 +101,22 @@
 /* 色彩模式切換：靠右，跟麵包屑分開 —— 它是全站設定，不屬於這一頁的路徑。
    只有圖示，所以做成正方形（寬 = 高），不讓 .btn-sm 的左右 padding 把它拉成長條。 */
 .shell-theme { margin-left: auto; flex: none; width: var(--control-sm); padding: 0; }
+/* 右上角「目前是誰」：有它時由它靠右，主題按鈕跟在後面。名字太長就截斷（完整的在 title）。 */
+.shell-account {
+  margin-left: auto; flex: none; max-width: 16rem;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.shell-account:not([hidden]) + .shell-theme { margin-left: var(--space-2); }
+
+/* 登入頁的「用管理者 token 登入」：收起來的備用入口。 */
+.login-fallback > summary { cursor: pointer; color: var(--text-secondary); }
+.login-fallback[open] > summary { margin-bottom: var(--space-3); }
+
+/* 邀請 / 重設密碼頁上方的「帳號、權限、到期」。 */
+.link-summary { display: grid; gap: var(--space-1); margin-bottom: var(--space-4); }
+.link-summary p { margin: 0; }
+
+.plain-list { margin: 0 0 var(--space-3); padding-left: var(--space-5); display: grid; gap: var(--space-1); }
 
 .breadcrumb {
   display: flex;
@@ -1317,3 +1333,16 @@ a.agent-card-hit:focus-visible::after,
 .data-row--audit {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1fr);
 }
+
+/* 使用者卡（users-card.js）：每個專案一列「名稱 + 下拉」。 */
+.role-pick { display: grid; gap: var(--space-2); }
+.role-pick-row {
+  display: grid; grid-template-columns: minmax(8rem, 14rem) 10rem; align-items: center; gap: var(--space-3);
+  font-size: var(--text-sm);
+}
+.card-subtitle { margin: var(--space-4) 0 var(--space-2); font-size: var(--text-sm); color: var(--text-secondary); }
+.user-edit {
+  display: grid; gap: var(--space-3); margin-top: var(--space-2); padding: var(--space-3);
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
+}
+.keys-plaintext { overflow-wrap: anywhere; }

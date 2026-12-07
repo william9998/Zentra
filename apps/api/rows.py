@@ -524,3 +524,47 @@ ALL_ROWS: tuple[type[RowMixin], ...] = (
     Application, ApplicationRevision, ApplicationDeployment, RegistryCredential, ApplicationSecret,
     ApplicationRun, ApplicationDeleteRequest, AccessToken, AuditEvent, Project,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class User(RowMixin):
+    """一個人（specs/api.md〈使用者〉）。"""
+
+    TABLE: ClassVar[str] = "users"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "email", "name", "password_hash", "is_admin", "created_by", "created_at", "updated_at",
+        "last_login_at", "disabled_at",
+    )
+    id: uuid.UUID
+    email: str
+    name: str
+    password_hash: str
+    is_admin: bool
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+    last_login_at: datetime | None
+    disabled_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class UserLink(RowMixin):
+    """管理者產生的一次性連結：邀請或重設密碼。"""
+
+    TABLE: ClassVar[str] = "user_links"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "kind", "email", "user_id", "is_admin", "projects", "created_by", "created_at", "expires_at",
+        "used_at", "revoked_at",
+    )
+    id: uuid.UUID
+    kind: str
+    email: str
+    user_id: uuid.UUID | None
+    is_admin: bool
+    #: [{"project": 名稱, "role": "read" | "deploy"}]
+    projects: Any
+    created_by: str
+    created_at: datetime
+    expires_at: datetime
+    used_at: datetime | None
+    revoked_at: datetime | None

@@ -157,6 +157,7 @@ label {
 
 input[type="text"],
 input[type="password"],
+input[type="email"],
 input[type="search"],
 select,
 textarea {
@@ -175,11 +176,13 @@ textarea { resize: vertical; line-height: var(--leading-relaxed); }
 
 input[type="text"]::placeholder,
 input[type="password"]::placeholder,
+input[type="email"]::placeholder,
 input[type="search"]::placeholder,
 textarea::placeholder { color: var(--text-disabled); }
 
 input[type="text"]:focus-visible,
 input[type="password"]:focus-visible,
+input[type="email"]:focus-visible,
 input[type="search"]:focus-visible,
 select:focus-visible,
 textarea:focus-visible { border-color: var(--border-focus); }

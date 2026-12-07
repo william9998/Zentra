@@ -1,7 +1,7 @@
 // Application 詳細頁：/console/applications/{name}（specs/application.md）。
 // 名稱從網址讀（沒有前端路由器）。
 
-import { ApiError, clientError, getApplication, isJobApp, isWorkerApp } from '../api.js';
+import { ApiError, clientError, getApplication, isAdminViewer, isJobApp, isWorkerApp } from '../api.js';
 import { onLeave } from '../components/app-common.js';
 import { mount as mountDeleteRequests } from '../components/app-delete-requests-card.js';
 import { mount as mountDeploy } from '../components/app-deploy-card.js';
@@ -166,11 +166,12 @@ async function main() {
     onSaved: (next) => { app = next; secrets.refresh(); },
   });
   // AI 申請刪除這個 Application 時才出現。同意了就回清單（這頁的東西正在被收掉）。
-  const deleteRequest = mountDeleteRequests(q('[data-delete-request]'), {
+  const deleteRequest = !(await isAdminViewer()) ? null : mountDeleteRequests(q('[data-delete-request]'), {
     appName: name,
     onDecided: (approved) => { if (approved) location.assign('/console/applications'); },
   });
-  parts.push(deploy, runtime, secrets, settings, deleteRequest);
+  parts.push(deploy, runtime, secrets, settings);
+  if (deleteRequest) parts.push(deleteRequest);
   if (metrics) parts.push(metrics);
   if (runs) parts.push(runs);
 }

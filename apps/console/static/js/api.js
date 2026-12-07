@@ -1245,20 +1245,149 @@ export async function deleteRegistry(registryId) {
   await req('/registries/' + encodeURIComponent(registryId), { method: 'DELETE' });
 }
 
+function viewRoles(items) {
+  return (items || []).map((item) => ({ project: item.project, role: item.role }));
+}
+
 function viewSession(raw) {
-  return { authRequired: raw.auth_required === true, authenticated: raw.authenticated === true };
+  const user = raw.user;
+  return {
+    authRequired: raw.auth_required === true,
+    authenticated: raw.authenticated === true,
+    // admin（全部）/ user（看 user.projects）/ none
+    access: raw.access || 'none',
+    user: user ? {
+      userId: user.user_id, email: user.email, name: user.name, isAdmin: user.is_admin === true,
+      projects: viewRoles(user.projects),
+    } : null,
+  };
 }
 
-export async function getSession() {
-  return viewSession(await req('/session'));
+/** GET /v1/session —— 現在是誰。結果在這一頁裡快取（每頁開頭問一次就夠）。 */
+let sessionPromise = null;
+export function getSession({ fresh = false } = {}) {
+  if (fresh || !sessionPromise) {
+    sessionPromise = req('/session').then(viewSession);
+    sessionPromise.catch(() => { sessionPromise = null; });
+  }
+  return sessionPromise;
 }
 
-export async function signIn(token) {
+/** 現在看這一頁的人是不是管理者（管理者 token、管理者帳號、或平台沒設 token）。查不到當作是，
+ *  讓 API 自己決定擋不擋 —— 這只用來「不去要一般使用者拿不到的東西」，不是權限檢查。 */
+export async function isAdminViewer() {
+  try {
+    return (await getSession()).access !== 'user';
+  } catch (_) {
+    return true;
+  }
+}
+
+/** POST /v1/session —— email + 密碼。錯了不導頁，讓登入頁顯示錯誤。 */
+export async function signIn(email, password) {
+  return viewSession(await req('/session', { ...jsonPost({ email, password }), noLoginRedirect: true }));
+}
+
+/** POST /v1/session —— 管理者 token（備用入口）。 */
+export async function signInWithToken(token) {
   return viewSession(await req('/session', { ...jsonPost({ token }), noLoginRedirect: true }));
 }
 
 export async function signOut() {
   await req('/session', { method: 'DELETE' });
+}
+
+/** POST /v1/session/password —— 自己改密碼；其他瀏覽器的登入會被登出。 */
+export async function changePassword(currentPassword, newPassword) {
+  await req('/session/password', {
+    ...jsonPost({ current_password: currentPassword, new_password: newPassword }), noLoginRedirect: true,
+  });
+}
+
+// ---- 使用者（specs/api.md〈使用者〉）----
+
+function viewUser(raw) {
+  return {
+    userId: raw.user_id,
+    email: raw.email,
+    name: raw.name,
+    isAdmin: raw.is_admin === true,
+    projects: viewRoles(raw.projects),
+    state: raw.state,
+    createdBy: raw.created_by,
+    createdAt: toDate(raw.created_at),
+    lastLoginAt: toDate(raw.last_login_at),
+    disabledAt: toDate(raw.disabled_at),
+  };
+}
+
+function viewInvite(raw) {
+  return {
+    inviteId: raw.invite_id,
+    email: raw.email,
+    isAdmin: raw.is_admin === true,
+    projects: viewRoles(raw.projects),
+    state: raw.state,
+    createdBy: raw.created_by,
+    createdAt: toDate(raw.created_at),
+    expiresAt: toDate(raw.expires_at),
+    usedAt: toDate(raw.used_at),
+  };
+}
+
+function viewIssuedLink(raw) {
+  return { inviteId: raw.invite_id, kind: raw.kind, email: raw.email, expiresAt: toDate(raw.expires_at), url: raw.url };
+}
+
+/** GET /v1/users —— 只有管理者。 */
+export async function listUsers() {
+  const raw = await req('/users');
+  return (raw.items || []).map(viewUser);
+}
+
+/** PATCH /v1/users/{id} —— 只送要改的；projects 整份取代。 */
+export async function updateUser(userId, { name, isAdmin, disabled, projects } = {}) {
+  const body = {};
+  if (name !== undefined) body.name = name;
+  if (isAdmin !== undefined) body.is_admin = isAdmin;
+  if (disabled !== undefined) body.disabled = disabled;
+  if (projects !== undefined) body.projects = projects;
+  return viewUser(await req('/users/' + encodeURIComponent(userId), jsonPatch(body)));
+}
+
+/** POST /v1/users/{id}/reset-link —— `url` 只有這一次拿得到。 */
+export async function createResetLink(userId) {
+  return viewIssuedLink(await req('/users/' + encodeURIComponent(userId) + '/reset-link', jsonPost({})));
+}
+
+/** GET /v1/user-invites */
+export async function listInvites() {
+  const raw = await req('/user-invites');
+  return (raw.items || []).map(viewInvite);
+}
+
+/** POST /v1/user-invites —— `url` 只有這一次拿得到。 */
+export async function createInvite({ email, isAdmin, projects }) {
+  return viewIssuedLink(await req('/user-invites', jsonPost({ email, is_admin: isAdmin, projects: projects || [] })));
+}
+
+/** DELETE /v1/user-invites/{id} */
+export async function revokeInvite(inviteId) {
+  return viewInvite(await req('/user-invites/' + encodeURIComponent(inviteId), { method: 'DELETE' }));
+}
+
+/** POST /v1/user-links/check —— 打開邀請 / 重設密碼連結時先看內容。 */
+export async function checkUserLink(token) {
+  const raw = await req('/user-links/check', { ...jsonPost({ token }), noLoginRedirect: true });
+  return { kind: raw.kind, email: raw.email, isAdmin: raw.is_admin === true, projects: viewRoles(raw.projects),
+    expiresAt: toDate(raw.expires_at) };
+}
+
+/** POST /v1/user-links/use —— 接受邀請 / 重設密碼，成功就登入了。 */
+export async function useUserLink(token, { name, password }) {
+  const body = { token, password };
+  if (name) body.name = name;
+  return viewSession(await req('/user-links/use', { ...jsonPost(body), noLoginRedirect: true }));
 }
 
 /**

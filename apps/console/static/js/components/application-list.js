@@ -5,7 +5,9 @@
 // 專案清單只有 admin 讀得到；讀不到就當作只有 default。
 // 所有使用者字串一律 textContent。
 
-import { ApiError, createApplication, isJobApp, isWorkerApp, listApplications, listProjects } from '../api.js';
+import {
+  ApiError, createApplication, isAdminViewer, isJobApp, isWorkerApp, listApplications, listProjects,
+} from '../api.js';
 import { createErrorBox, el } from '../dom.js';
 import { statusNode } from './app-common.js';
 
@@ -21,7 +23,7 @@ const FRAME = `
     <div data-app-error hidden></div>
     <div class="data-list" data-app-list></div>
   </section>
-  <section class="card">
+  <section class="card" data-app-create hidden>
     <div class="card-header"><h2 class="card-title">建立 Application</h2></div>
     <p class="field-hint">先建立、再部署。建立後到詳細頁貼上 image（或讓 CI 呼叫部署 API）才會真的上線。</p>
     <form class="dialog-form" data-app-form novalidate>
@@ -186,15 +188,19 @@ export function mount(root) {
 
   const load = async () => {
     try {
+      // 一般使用者：不能建立 Application、拿不到專案清單（專案從看得到的 Application 湊出來）。
+      const admin = await isAdminViewer();
+      root.querySelector('[data-app-create]').hidden = !admin;
       const [apps, found] = await Promise.all([
         listApplications(),
-        listProjects().catch((error) => {
-          if (error instanceof ApiError) return [];  // 不是 admin：看不到專案清單
+        admin ? listProjects().catch((error) => {
+          if (error instanceof ApiError) return [];
           throw error;
-        }),
+        }) : Promise.resolve(null),
       ]);
       rows = apps;
-      projects = found;
+      projects = found || [...new Set(apps.map((item) => item.project).filter(Boolean))].sort()
+        .map((name) => ({ name }));
       fillProjects();
       listError.hidden = true;
     } catch (error) {

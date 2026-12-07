@@ -1412,3 +1412,127 @@ class ProjectResponse(BaseModel):
 
 class ProjectListResponse(BaseModel):
     items: list[ProjectResponse]
+
+
+# ── 使用者（specs/api.md〈使用者〉）──────────────────────────────────────
+
+#: email 只做基本檢查（有 @、有網域、沒有空白）；真的對不對，邀請連結送不送得到就知道了。
+EMAIL_PATTERN = r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]+$"
+
+
+class UserProjectRole(BaseModel):
+    """在一個專案裡能做什麼：read（看）/ deploy（看 + 部署、回滾、手動執行、改 spec）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project: str = Field(pattern=APPLICATION_NAME_PATTERN)
+    role: AccessTokenRole
+
+    @field_validator("role")
+    @classmethod
+    def _role(cls, value: AccessTokenRole) -> AccessTokenRole:
+        if value is AccessTokenRole.ADMIN:
+            raise ValueError("a project role is read or deploy; make the person an admin instead")
+        return value
+
+
+def _unique_projects(value: list[UserProjectRole]) -> list[UserProjectRole]:
+    names = [item.project for item in value]
+    if len(names) != len(set(names)):
+        raise ValueError("each project can appear once")
+    return sorted(value, key=lambda item: item.project)
+
+
+class CreateUserInviteRequest(StrictRequest):
+    email: str = Field(max_length=254, pattern=EMAIL_PATTERN)
+    #: 平台管理者（什麼都能做）。是的話 projects 要空。
+    is_admin: bool = False
+    projects: list[UserProjectRole] = Field(default_factory=list, max_length=100)
+
+    @field_validator("projects")
+    @classmethod
+    def _projects(cls, value: list[UserProjectRole]) -> list[UserProjectRole]:
+        return _unique_projects(value)
+
+
+class UserInviteResponse(BaseModel):
+    invite_id: str
+    email: str
+    is_admin: bool
+    projects: list[UserProjectRole]
+    #: pending（還能用）/ used / revoked / expired
+    state: str
+    created_by: str
+    created_at: datetime
+    expires_at: datetime
+    used_at: datetime | None
+
+
+class IssuedUserLinkResponse(BaseModel):
+    """產生一次性連結的回應。**`url` 只出現這一次**，之後讀不回來；弄丟就再產生一條（舊的自動作廢）。"""
+
+    #: 邀請：invite_id；重設密碼：null。
+    invite_id: str | None
+    kind: Literal["invite", "reset"]
+    email: str
+    expires_at: datetime
+    #: 傳給對方的連結。token 在 `#` 後面，不會出現在伺服器的存取紀錄裡。
+    url: str
+
+
+class UserInviteListResponse(BaseModel):
+    items: list[UserInviteResponse]
+
+
+class UserResponse(BaseModel):
+    user_id: str
+    email: str
+    name: str
+    is_admin: bool
+    projects: list[UserProjectRole]
+    #: active / disabled
+    state: str
+    created_by: str
+    created_at: datetime
+    last_login_at: datetime | None
+    disabled_at: datetime | None
+
+
+class UserListResponse(BaseModel):
+    items: list[UserResponse]
+
+
+class UpdateUserRequest(StrictRequest):
+    """只改有帶的欄位。projects 是整份取代。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    is_admin: bool | None = None
+    #: true = 停用（立刻登出、不能再登入）；false = 恢復。
+    disabled: bool | None = None
+    projects: list[UserProjectRole] | None = Field(default=None, max_length=100)
+
+    @field_validator("projects")
+    @classmethod
+    def _projects(cls, value: list[UserProjectRole] | None) -> list[UserProjectRole] | None:
+        return None if value is None else _unique_projects(value)
+
+
+class CheckUserLinkRequest(StrictRequest):
+    token: str = Field(min_length=1, max_length=128)
+
+
+class UserLinkResponse(BaseModel):
+    """一次性連結的內容（打開連結時顯示「你被邀請成為…」）。"""
+
+    kind: Literal["invite", "reset"]
+    email: str
+    is_admin: bool
+    projects: list[UserProjectRole]
+    expires_at: datetime
+
+
+class UseUserLinkRequest(StrictRequest):
+    token: str = Field(min_length=1, max_length=128)
+    #: 邀請：要填；重設密碼：不用。
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)

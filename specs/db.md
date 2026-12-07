@@ -55,6 +55,10 @@ docker compose exec -T app python -m apps.api.migrations
 | `application_runs` | 排程工作的一次執行 | `status` ∈ PENDING / RUNNING / SUCCEEDED / FAILED；`trigger` ∈ SCHEDULE / MANUAL / RERUN；`job_name`（k3s Job）唯一；`log_tail` 最後 64 KB；每 Application 留 100 筆；跟著 Application `CASCADE` |
 | `access_tokens` | 限定權限的 token（`specs/api.md`〈認證〉） | 只存 SHA-256（`token_hash` 唯一）；`role` ∈ read / deploy / admin；`applications` / `projects` 是名稱陣列，`NULL` = 全部，兩個最多一個有值、admin 都必須 `NULL`（CHECK）；撤銷是軟的 |
 | `audit_events` | 操作紀錄（`specs/api.md`〈操作紀錄〉） | `source` ∈ rest / mcp；`outcome` ∈ OK / DENIED / FAILED；token、MCP key 刪掉時 `SET NULL`；留 90 天，app 寫入時順手刪更舊的 |
+| `users` | Console 的人（`specs/api.md`〈使用者〉） | `email` 唯一、一律小寫（CHECK）；`password_hash` 是 scrypt；`is_admin`；停用是軟的（`disabled_at`） |
+| `user_projects` | 一個人在一個專案的權限 | PK (`user_id`, `project_id`)；`role` ∈ read / deploy；人或專案刪掉跟著刪 |
+| `user_links` | 一次性連結：邀請 / 重設密碼 | `kind` ∈ invite / reset（reset 一定有 `user_id`）；只存 SHA-256；`projects` 是 JSONB `[{project, role}]`，接受時才寫進 `user_projects`；7 天、用一次 |
+| `user_sessions` | Console 的登入狀態 | 只存 SHA-256；7 天；登出、停用、改 / 重設密碼時刪掉 |
 | `application_delete_requests` | AI（MCP）申請刪除 Application | `status` ∈ PENDING / APPROVED / REJECTED / EXPIRED；一個 Application 同時只有一筆 PENDING（部分唯一索引）；`expires_at` = 建立 + 24 小時，過期的 PENDING 在讀寫時收成 EXPIRED；跟著 Application `CASCADE` |
 | `application_secrets` | Application 的機密 | PK `(application_id, name)`，跟著 Application `CASCADE`；`ciphertext` 用 `ZENTRA_APPS_SECRET_KEY` 加密；spec 只存名稱 |
 

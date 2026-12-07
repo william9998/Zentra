@@ -78,6 +78,17 @@ async def console_login() -> FileResponse:
     return await _page("login.html")
 
 
+# 邀請 / 重設密碼的連結頁（token 在 `#` 後面，伺服器看不到）。
+@router.get("/console/link")
+async def console_link() -> FileResponse:
+    return await _page("link.html")
+
+
+@router.get("/console/account")
+async def console_account() -> FileResponse:
+    return await _page("account.html")
+
+
 @router.get("/console/agents")
 async def console_agents() -> FileResponse:
     return await _page("agents.html")

@@ -3,6 +3,7 @@ import { mount as mountDeleteRequests } from '../components/app-delete-requests-
 import { onLeave } from '../components/app-common.js';
 import { mount as mountRegistries } from '../components/registries-card.js';
 import { mount as mountShell } from '../shell.js';
+import { isAdminViewer } from '../api.js';
 
 const PAGE = `
   <div class="page">
@@ -18,12 +19,14 @@ const PAGE = `
   </div>
 `;
 
-function main() {
+async function main() {
   const app = document.getElementById('app');
   const shell = mountShell(document.body, { breadcrumb: [{ text: 'Applications' }] });
   app.innerHTML = PAGE;
   let list = mountList(app.querySelector('[data-list]'));
-  const requests = mountDeleteRequests(app.querySelector('[data-delete-requests]'), {
+  // 刪除申請、registry 憑證只有管理者能處理：一般使用者不顯示（也不去要）。
+  const admin = await isAdminViewer();
+  const requests = !admin ? null : mountDeleteRequests(app.querySelector('[data-delete-requests]'), {
     // 同意之後清單上那個 app 變成「刪除中」：重掛一次清單。
     onDecided: (approved) => {
       if (!approved) return;
@@ -31,11 +34,11 @@ function main() {
       list = mountList(app.querySelector('[data-list]'));
     },
   });
-  const registries = mountRegistries(app.querySelector('[data-registries]'));
+  const registries = admin ? mountRegistries(app.querySelector('[data-registries]')) : null;
   onLeave(() => {
-    requests.destroy();
+    if (requests) requests.destroy();
     list.destroy();
-    registries.destroy();
+    if (registries) registries.destroy();
     shell.destroy();
   });
 }
