@@ -73,6 +73,11 @@ async def root() -> RedirectResponse:
     return RedirectResponse("/console/agents", status_code=307)
 
 
+@router.get("/console/login")
+async def console_login() -> FileResponse:
+    return await _page("login.html")
+
+
 @router.get("/console/agents")
 async def console_agents() -> FileResponse:
     return await _page("agents.html")
@@ -87,6 +92,16 @@ async def console_version_new(agent_id: str) -> FileResponse:
 @router.get("/console/agents/{agent_id}")
 async def console_agent(agent_id: str) -> FileResponse:
     return await _page("agent.html")
+
+
+@router.get("/console/applications")
+async def console_applications() -> FileResponse:
+    return await _page("applications.html")
+
+
+@router.get("/console/applications/{app_name}")
+async def console_application(app_name: str) -> FileResponse:
+    return await _page("application.html")
 
 
 @router.get("/console/mcp")

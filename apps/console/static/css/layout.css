@@ -1205,3 +1205,44 @@ a.agent-card-hit:focus-visible::after,
 .fold-sub-title { font-size: var(--text-md); font-weight: 500; }
 
 @media (prefers-reduced-motion: reduce) { .fold-chevron { transition: none; } }
+
+/* ---- Application（specs/application.md）---- */
+/* 部署狀態沿用 Run 的顏色語意：排隊 = queued、進行中 = running、被更新的取代 = cancelled。 */
+.status-dot--PENDING     { background: var(--status-queued); }
+.status-dot--IN_PROGRESS { background: var(--status-running); animation: pulse 1.5s ease-in-out infinite; }
+.status-dot--SUPERSEDED  { background: var(--status-cancelled); }
+
+/* 名稱／狀態／線上版本／網址 */
+.data-row--apps { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 0.6fr) minmax(0, 1.6fr); }
+/* 狀態／版本／image／誰／時間／動作 */
+.data-row--deploys {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.5fr) minmax(0, 2fr) minmax(0, 0.8fr) minmax(0, 1fr) auto;
+}
+/* 版本／image／平台／時間／動作 */
+.data-row--revisions {
+  grid-template-columns: minmax(0, 0.5fr) minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1fr) auto;
+}
+/* Pod／版本／狀態／重啟／上次結束 */
+.data-row--pods { grid-template-columns: minmax(0, 2fr) minmax(0, 0.5fr) minmax(0, 1fr) minmax(0, 0.5fr) minmax(0, 1fr); }
+.data-row--registries { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 0.6fr) auto; }
+.data-row--app-secrets { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1fr) auto; }
+
+.app-log {
+  max-height: calc(var(--row-height) * 14);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: var(--text-xs);
+}
+.app-spec-editor {
+  width: 100%;
+  min-height: calc(var(--row-height) * 9);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+.text-break { overflow-wrap: anywhere; }
+
+@media (max-width: 768px) {
+  .data-row--apps, .data-row--deploys, .data-row--revisions, .data-row--pods,
+  .data-row--registries, .data-row--app-secrets { grid-template-columns: minmax(0, 1fr); }
+}

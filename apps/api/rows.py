@@ -300,8 +300,95 @@ class EgressCall(RowMixin):
     created_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class Application(RowMixin):
+    TABLE: ClassVar[str] = "applications"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "name", "type", "description", "spec", "live_revision_id",
+        "deleting_at", "created_at", "updated_at",
+    )
+    id: uuid.UUID
+    name: str
+    type: str
+    description: str | None
+    spec: Any
+    live_revision_id: uuid.UUID | None
+    deleting_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationRevision(RowMixin):
+    TABLE: ClassVar[str] = "application_revisions"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "application_id", "number", "image_ref", "image_digest", "spec",
+        "spec_hash", "platforms", "created_at",
+    )
+    id: uuid.UUID
+    application_id: uuid.UUID
+    number: int
+    image_ref: str
+    image_digest: str
+    spec: Any
+    spec_hash: str
+    platforms: Any
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationDeployment(RowMixin):
+    TABLE: ClassVar[str] = "application_deployments"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "application_id", "revision_id", "previous_revision_id", "status",
+        "error", "idempotency_key", "request_hash", "actor", "requested_image",
+        "created_at", "started_at", "finished_at", "mcp_check",
+    )
+    id: uuid.UUID
+    application_id: uuid.UUID
+    revision_id: uuid.UUID
+    previous_revision_id: uuid.UUID | None
+    status: str
+    error: Any
+    idempotency_key: str | None
+    request_hash: str
+    actor: str
+    requested_image: str | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    mcp_check: Any
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryCredential(RowMixin):
+    TABLE: ClassVar[str] = "registry_credentials"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "host", "username", "ciphertext", "last_four", "created_at", "updated_at",
+    )
+    id: uuid.UUID
+    host: str
+    username: str
+    ciphertext: str
+    last_four: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationSecret(RowMixin):
+    TABLE: ClassVar[str] = "application_secrets"
+    COLUMNS: ClassVar[tuple[str, ...]] = ("application_id", "name", "ciphertext", "created_at", "updated_at")
+    application_id: uuid.UUID
+    name: str
+    ciphertext: str
+    created_at: datetime
+    updated_at: datetime
+
+
 ALL_ROWS: tuple[type[RowMixin], ...] = (
     Agent, AgentVersion, Run, RunEvent, LlmCall, AgentLlmCredential,
     AgentContainer, AgentApiKey, AgentSettings, AgentSecret,
     AgentEgressRule, AgentEmailSender, EgressCall,
+    Application, ApplicationRevision, ApplicationDeployment, RegistryCredential, ApplicationSecret,
 )

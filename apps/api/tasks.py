@@ -26,6 +26,12 @@ PURGE_TASK_NAME = "zentra.agent.purge"
 # k3s 模式：Console 開著容器卡時更新 Pod 清單快照。走 q.build：它要連 k3s。
 K3S_SNAPSHOT_TASK_NAME = "zentra.container.k3s_snapshot"
 
+# Application（specs/application.md）：部署與刪除都要連 k3s、會等很久，走 q.build。
+APP_DEPLOY_TASK_NAME = "zentra.app.deploy"
+APP_TEARDOWN_TASK_NAME = "zentra.app.teardown"
+#: 查 k3s 上的實況（狀態、log）。api 同步等結果，所以有逾時。
+APP_INSPECT_TASK_NAME = "zentra.app.inspect"
+
 _producer = Celery("zentra-producer", broker=_settings.redis_url, backend=_settings.redis_url)
 _producer.conf.task_routes = {
     RUN_TASK_NAME: {"queue": RUN_QUEUE},
@@ -34,6 +40,9 @@ _producer.conf.task_routes = {
     FINALIZE_TASK_NAME: {"queue": RUN_QUEUE},
     PURGE_TASK_NAME: {"queue": BUILD_QUEUE},
     K3S_SNAPSHOT_TASK_NAME: {"queue": BUILD_QUEUE},
+    APP_DEPLOY_TASK_NAME: {"queue": BUILD_QUEUE},
+    APP_TEARDOWN_TASK_NAME: {"queue": BUILD_QUEUE},
+    APP_INSPECT_TASK_NAME: {"queue": BUILD_QUEUE},
 }
 
 
@@ -100,3 +109,29 @@ def dispatch_agent_purge(payload: dict) -> str:
         task_id=f"purge:{payload.get('agent_id')}",
     )
     return result.id
+
+
+def dispatch_app_deploy(deployment_id: str) -> str:
+    """請 worker 執行一筆部署。重送沒關係：worker 只處理還是 PENDING 的。"""
+    return _producer.send_task(APP_DEPLOY_TASK_NAME, args=[deployment_id]).id
+
+
+def dispatch_app_teardown(application_id: str) -> str:
+    """請 worker 收掉一個已登記刪除的 Application 的 k3s 資源，再刪 DB 列。"""
+    return _producer.send_task(APP_TEARDOWN_TASK_NAME, args=[application_id]).id
+
+
+def inspect_app(app_name: str, kind: str, params: dict, *, timeout: float) -> dict | None:
+    """請 worker 讀 k3s 的實況並**等它回來**（api 沒有 kubeconfig）。逾時回 None。
+
+    任務帶 `expires`：worker 忙到逾時後才撿到，就直接丟掉，不白做。
+    """
+    from celery.exceptions import TimeoutError as CeleryTimeout
+
+    result = _producer.send_task(APP_INSPECT_TASK_NAME, args=[app_name, kind, params], expires=timeout)
+    try:
+        return result.get(timeout=timeout)
+    except CeleryTimeout:
+        return None
+    finally:
+        result.forget()

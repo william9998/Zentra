@@ -1,0 +1,766 @@
+"""Application 在 k3s 上的樣子（specs/application.md）。只有 worker 用。
+
+一個 Application = 同名的一組 k3s 資源（名稱 `app-<name>`，namespace `zentra-apps`）：
+
+| 資源 | 用途 |
+|---|---|
+| Deployment | 跑使用者的 image；新版本先起來、通過健康檢查才收舊的 |
+| Service | 叢集內的固定位址（:80 → 容器的 port） |
+| Ingress | 對外網址 `<name>.<domain>`（`expose = public` 才有） |
+| NetworkPolicy `app-<name>-egress` | 使用者允許的連出網段（有規則才有；namespace 預設全擋） |
+| Secret `app-<name>-env-<部署 id>` | `spec.secrets` 的值（有引用才有）。每次部署一份、建了就不改（immutable） |
+
+## MCP 檢查（`type = mcp`）
+
+Pod 多一道就緒條件（readiness gate `zentra.io/mcp-ready`）：健康檢查過了還不夠，要平台經過 API server 的
+Pod proxy 實際打過 `initialize` / `tools/list`（`apps/sandbox/mcp_probe.py`）、把條件設成 True，Pod 才接流量。
+所以新版不會講 MCP 時，流量一直留在舊版，舊版也不會被收掉。
+
+- 部署時 `wait_rollout` 檢查新 Pod：健康檢查過了之後 `MCP_CHECK_GRACE_SECONDS` 內還不通過 → 失敗（stage `MCP`）。
+- 之後才冒出來的 Pod（被重排、刪掉重建）由 worker 每 5 秒的 `reconcile_mcp_gates` 補檢查，
+  不然它永遠不會接流量。
+
+機密每次部署凍結一份：新版失敗退回舊版時，舊版拿回的是**它當時的值**，不是剛換的新值。
+上線結束後只留線上那次部署的一份，其餘刪掉。
+
+## 安全基線（不管使用者怎麼設都一樣）
+
+- 非 root（uid 65534）、拿掉所有 capability、不能提權、seccomp `RuntimeDefault`
+- 根目錄唯讀，只有 `/tmp` 可寫
+- 沒有 k3s 憑證（`automountServiceAccountToken: false`）、沒有其他服務的環境變數
+- namespace 的 Pod Security `restricted` 再擋一次（driver 漏設時的第二道關）
+- 連出：namespace 預設全擋；使用者開的網段一律挖掉平台網段（`APPS_EGRESS_DENY_CIDRS` + 每個節點的 IP）
+- init container `netguard`：確認連不到平台（redis）才啟動使用者程式（k3s 套網路規則有約一秒空檔）
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import re
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import urllib3
+from kubernetes import client as k8s
+from kubernetes import config as k8s_config
+from kubernetes.client.rest import ApiException
+
+log = logging.getLogger(__name__)
+
+MANAGED_LABEL = "zentra.io/managed"
+APP_LABEL = "zentra.io/app"
+DEPLOYMENT_LABEL = "zentra.io/deployment-id"
+REVISION_ANNOTATION = "zentra.io/revision"
+KIND_LABEL = "zentra.io/kind"
+#: Application 的類型（api / mcp / agent），放在 Pod 上，撿漏時不用讀 DB。
+TYPE_LABEL = "zentra.io/type"
+MCP_GATE = "zentra.io/mcp-ready"
+MCP_PATH_ANNOTATION = "zentra.io/mcp-path"
+DEFAULT_MCP_PATH = "/mcp"
+#: 健康檢查過了之後，MCP 檢查最多再等這麼久（程式可能還在載入工具）。
+MCP_CHECK_GRACE_SECONDS = 30
+#: 撿漏只碰「健康檢查過了這麼久還沒通過」的 Pod：部署中的新 Pod 留給 wait_rollout 判。
+MCP_RECONCILE_AFTER_SECONDS = MCP_CHECK_GRACE_SECONDS + 30
+#: 一次最多讀幾個 Pod 的 log、每個 Pod 最多回多少字。
+MAX_LOG_PODS = 10
+MAX_LOG_CHARS = 256 * 1024
+APP_CONTAINER = "app"
+NETGUARD_SECONDS = 60
+#: 連續重啟這麼多次就不等了，直接判失敗（多半是程式一啟動就掛）。
+MAX_RESTARTS_DURING_ROLLOUT = 3
+
+#: 這些狀態代表容器不會自己好起來。
+_FATAL_WAITING = {
+    "ImagePullBackOff": "拉不到 image",
+    "InvalidImageName": "image 名稱不合法",
+    "ErrImageNeverPull": "拉不到 image",
+    "CreateContainerConfigError": "容器設定有誤",
+    "CreateContainerError": "容器建立失敗",
+    "RunContainerError": "容器啟動失敗",
+}
+
+
+class RolloutFailed(Exception):
+    """新版本沒能上線。`stage` ∈ APPLY / ROLLOUT / MCP。"""
+
+    def __init__(self, message: str, *, stage: str, details: dict | None = None) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.details = details or {}
+
+
+@dataclass(frozen=True)
+class AppTarget:
+    """要部署的東西。driver 不讀 DB，worker 把需要的欄位交進來。"""
+
+    name: str
+    deployment_id: str
+    revision: int
+    image_ref: str
+    spec: dict[str, Any]
+    #: 私有 registry 的 pull secret 名稱（`ensure_pull_secret` 建的）。公開 image 是 None。
+    pull_secret: str | None = None
+    #: Application 的類型。`mcp` 會多一道 MCP 檢查。
+    app_type: str = "api"
+
+    @property
+    def mcp_path(self) -> str | None:
+        if self.app_type != "mcp":
+            return None
+        return self.spec.get("mcp_path") or DEFAULT_MCP_PATH
+
+
+def resource_name(app_name: str) -> str:
+    return f"app-{app_name}"
+
+
+def env_secret_name(app_name: str, deployment_id: str) -> str:
+    return f"{resource_name(app_name)}-env-{deployment_id}"
+
+
+def _iso(value) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _host_port(address: str) -> tuple[str, int]:
+    host, _, port = address.rpartition(":")
+    return host, int(port)
+
+
+class K3sAppsDriver:
+    def __init__(
+        self,
+        *,
+        kubeconfig: str,
+        namespace: str,
+        domain: str,
+        ingress_class: str,
+        isolation_probe: str,
+        netguard_image: str,
+        deny_cidrs: list[str],
+    ) -> None:
+        api_client = k8s_config.new_client_from_config(config_file=kubeconfig)
+        self._api_client = api_client
+        self.core = k8s.CoreV1Api(api_client)
+        self.apps = k8s.AppsV1Api(api_client)
+        self.net = k8s.NetworkingV1Api(api_client)
+        self.namespace = namespace
+        self.domain = domain
+        self.ingress_class = ingress_class
+        self._probe = _host_port(isolation_probe)
+        self._netguard_image = netguard_image
+        self._deny = [ipaddress.IPv4Network(cidr) for cidr in deny_cidrs]
+
+    # ── 產生資源 ───────────────────────────────────────────────────────
+
+    def _labels(self, target: AppTarget) -> dict[str, str]:
+        return {MANAGED_LABEL: "true", APP_LABEL: target.name}
+
+    def render_deployment(self, target: AppTarget, *, timeout_seconds: int) -> dict[str, Any]:
+        """同一個 target 一定產生同一份 Pod 範本：退回舊版時 k3s 會直接沿用舊版那組 Pod。"""
+        spec = target.spec
+        name = resource_name(target.name)
+        limits = spec["resources"]
+        cpu_request = "50m"
+        locked_down = {
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "runAsNonRoot": True,
+            "runAsUser": 65534,
+            "runAsGroup": 65534,
+            "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
+        }
+        probe: dict[str, Any] = (
+            {"httpGet": {"path": spec["health_path"], "port": "http"}} if spec.get("health_path")
+            else {"tcpSocket": {"port": "http"}})
+        probe["timeoutSeconds"] = 3
+        probe_host, probe_port = self._probe
+        app = {
+            "name": APP_CONTAINER,
+            "image": target.image_ref,
+            "imagePullPolicy": "IfNotPresent",
+            "ports": [{"name": "http", "containerPort": spec["port"], "protocol": "TCP"}],
+            "env": [{"name": k, "value": v} for k, v in sorted(spec.get("env", {}).items())] + [
+                {"name": k, "valueFrom": {"secretKeyRef": {
+                    "name": env_secret_name(target.name, target.deployment_id), "key": k}}}
+                for k in sorted(spec.get("secrets") or {})],
+            "resources": {
+                "limits": {"cpu": limits["cpu"], "memory": limits["memory"]},
+                # 記憶體要多少就先保留多少，避免節點超賣後隨機被殺。
+                "requests": {"cpu": cpu_request, "memory": limits["memory"]},
+            },
+            "securityContext": locked_down,
+            # 啟動最多給 120 秒；之後每 10 秒一次，連續 3 次失敗就重啟容器。
+            "startupProbe": {**probe, "periodSeconds": 2, "failureThreshold": 60},
+            "readinessProbe": {**probe, "periodSeconds": 5, "failureThreshold": 3},
+            "livenessProbe": {**probe, "periodSeconds": 10, "failureThreshold": 3},
+            # 換版時舊容器先等 5 秒才收到 SIGTERM：入口要一兩秒才知道它下線了，
+            # 這段時間進來的請求還會送到它。實測不等的話換版那一刻會有 502。
+            # 用 k3s 內建的 sleep，不靠 image 裡有沒有 sleep 指令。
+            "lifecycle": {"preStop": {"sleep": {"seconds": 5}}},
+            "volumeMounts": [{"name": "tmp", "mountPath": "/tmp"}],
+        }
+        netguard = {
+            "name": "netguard",
+            "image": self._netguard_image,
+            "imagePullPolicy": "IfNotPresent",
+            "command": ["sh", "-c", (
+                f"i=0; until ! nc -z -w 2 {probe_host} {probe_port}; "
+                f"do i=$((i+1)); [ $i -ge {NETGUARD_SECONDS * 2} ] && "
+                "{ echo 'netguard: network isolation is not in effect' >&2; exit 1; }; sleep 0.5; done"
+            )],
+            "resources": {"limits": {"memory": "16Mi", "cpu": "100m"}, "requests": {"memory": "8Mi", "cpu": "10m"}},
+            "securityContext": locked_down,
+        }
+        labels = self._labels(target)
+        pod_labels = {**labels, DEPLOYMENT_LABEL: target.deployment_id}
+        pod_annotations = {REVISION_ANNOTATION: str(target.revision)}
+        gates: dict[str, Any] = {}
+        if target.mcp_path:
+            pod_labels[TYPE_LABEL] = "mcp"
+            pod_annotations[MCP_PATH_ANNOTATION] = target.mcp_path
+            gates["readinessGates"] = [{"conditionType": MCP_GATE}]
+        return {
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": name, "namespace": self.namespace, "labels": labels},
+            "spec": {
+                "replicas": spec["replicas"],
+                "selector": {"matchLabels": {APP_LABEL: target.name}},
+                # 新的先起來、通過健康檢查，才收舊的：新版壞掉時舊版一直在服務。
+                "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}},
+                "progressDeadlineSeconds": timeout_seconds,
+                "revisionHistoryLimit": 5,
+                "template": {
+                    "metadata": {"labels": pod_labels, "annotations": pod_annotations},
+                    "spec": {
+                        **gates,
+                        "automountServiceAccountToken": False,
+                        "enableServiceLinks": False,
+                        "terminationGracePeriodSeconds": 30,
+                        "securityContext": {
+                            "runAsNonRoot": True, "runAsUser": 65534, "runAsGroup": 65534,
+                            "seccompProfile": {"type": "RuntimeDefault"},
+                        },
+                        "initContainers": [netguard],
+                        "containers": [app],
+                        "imagePullSecrets": [{"name": target.pull_secret}] if target.pull_secret else [],
+                        "volumes": [{"name": "tmp", "emptyDir": {"sizeLimit": "256Mi"}}],
+                    },
+                },
+            },
+        }
+
+    def render_service(self, target: AppTarget) -> dict[str, Any]:
+        return {
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": resource_name(target.name), "namespace": self.namespace,
+                         "labels": self._labels(target)},
+            "spec": {
+                "type": "ClusterIP",
+                "selector": {APP_LABEL: target.name},
+                "ports": [{"name": "http", "port": 80, "targetPort": "http", "protocol": "TCP"}],
+            },
+        }
+
+    def host(self, app_name: str) -> str:
+        return f"{app_name}.{self.domain}"
+
+    def render_ingress(self, target: AppTarget) -> dict[str, Any]:
+        name = resource_name(target.name)
+        return {
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+            "metadata": {"name": name, "namespace": self.namespace, "labels": self._labels(target)},
+            "spec": {
+                "ingressClassName": self.ingress_class,
+                "rules": [{"host": self.host(target.name), "http": {"paths": [{
+                    "path": "/", "pathType": "Prefix",
+                    "backend": {"service": {"name": name, "port": {"number": 80}}},
+                }]}}],
+            },
+        }
+
+    def _node_networks(self) -> list[ipaddress.IPv4Network]:
+        """節點自己的 IP。k3s API（`10.43.0.1`）轉址後實際連到的是節點 IP:16443，
+        網路規則比對的是轉址後的位址 —— 只擋 Service 網段擋不住（實測連得到）。kubelet 也在節點 IP 上。"""
+        networks = []
+        for node in self.core.list_node().items:
+            for address in node.status.addresses or []:
+                if address.type in ("InternalIP", "ExternalIP"):
+                    try:
+                        networks.append(ipaddress.IPv4Network(f"{address.address}/32"))
+                    except ValueError:
+                        continue
+        return networks
+
+    def render_egress(self, target: AppTarget, *, extra_deny: list[ipaddress.IPv4Network] = ()) -> dict[str, Any] | None:
+        rules = target.spec.get("egress") or []
+        if not rules:
+            return None
+        deny = [*self._deny, *extra_deny]
+        egress: list[dict[str, Any]] = []
+        for rule in rules:
+            network = ipaddress.IPv4Network(rule["cidr"])
+            if any(network.subnet_of(d) for d in deny):
+                # 整條落在平台網段裡（API 擋得到的已經擋了；這裡是節點 IP 這種只有 k3s 知道的）。
+                log.warning("egress rule %s of app %s is inside a platform network; dropped", network, target.name)
+                continue
+            # 比平台網段大的規則（例 0.0.0.0/0）把平台那段挖掉。
+            excepted = [str(d) for d in deny if d.subnet_of(network)]
+            peer: dict[str, Any] = {"ipBlock": {"cidr": str(network)}}
+            if excepted:
+                peer["ipBlock"]["except"] = excepted
+            item: dict[str, Any] = {"to": [peer]}
+            if rule.get("ports"):
+                item["ports"] = [{"protocol": proto, "port": port}
+                                 for port in rule["ports"] for proto in ("TCP", "UDP")]
+            egress.append(item)
+        if not egress:
+            return None
+        # 有開任何連出就一起開 DNS（只到叢集的 CoreDNS），不然只能寫 IP。
+        egress.append({
+            "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+        })
+        return {
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": f"{resource_name(target.name)}-egress", "namespace": self.namespace,
+                         "labels": self._labels(target)},
+            "spec": {"podSelector": {"matchLabels": {APP_LABEL: target.name}},
+                     "policyTypes": ["Egress"], "egress": egress},
+        }
+
+    # ── image ──────────────────────────────────────────────────────────
+
+    def node_platform(self) -> str:
+        """節點的 `os/arch`（例 `linux/arm64`）。單節點；多節點時以第一個為準。"""
+        nodes = self.core.list_node().items
+        if not nodes:
+            raise RolloutFailed("the k3s cluster has no nodes", stage="APPLY")
+        info = nodes[0].status.node_info
+        return f"{info.operating_system}/{info.architecture}"
+
+    def ensure_pull_secret(self, host: str, docker_config_json: str) -> str:
+        """建立或更新這個 registry 主機的 pull secret，回傳名稱。同主機的 Application 共用一份。
+
+        只有節點拉 image 時用得到；Pod 本身拿不到（沒有掛進容器）。
+        """
+        name = "zentra-registry-" + re.sub(r"[^a-z0-9]+", "-", host.lower()).strip("-")
+        body = {
+            "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
+            "metadata": {"name": name, "namespace": self.namespace, "labels": {MANAGED_LABEL: "true"}},
+            "stringData": {".dockerconfigjson": docker_config_json},
+        }
+        try:
+            self._upsert(body, self.core.create_namespaced_secret, self.core.replace_namespaced_secret)
+        except ApiException as exc:
+            raise RolloutFailed(f"could not store the registry credentials in k3s: {exc.status} {_reason(exc)}",
+                                stage="APPLY") from exc
+        return name
+
+    def ensure_env_secret(self, target: AppTarget, values: dict[str, str]) -> None:
+        """這次部署的機密快照（key = 環境變數名）。已經有了（worker 重送）就沿用，不改：它是 immutable。"""
+        body = {
+            "apiVersion": "v1", "kind": "Secret", "type": "Opaque", "immutable": True,
+            "metadata": {"name": env_secret_name(target.name, target.deployment_id), "namespace": self.namespace,
+                         "labels": {**self._labels(target), KIND_LABEL: "env",
+                                    DEPLOYMENT_LABEL: target.deployment_id}},
+            "stringData": values,
+        }
+        try:
+            self.core.create_namespaced_secret(self.namespace, body)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise RolloutFailed(f"could not store the secrets in k3s: {exc.status} {_reason(exc)}",
+                                    stage="APPLY") from exc
+
+    def prune_env_secrets(self, app_name: str, keep: set[str]) -> None:
+        """刪掉這個 Application 用不到的機密快照（`keep` = 要留的部署 id）。失敗只記 log，下次再刪。"""
+        try:
+            items = self.core.list_namespaced_secret(
+                self.namespace, label_selector=f"{APP_LABEL}={app_name},{KIND_LABEL}=env").items
+            for item in items:
+                if (item.metadata.labels or {}).get(DEPLOYMENT_LABEL) not in keep:
+                    self._delete(self.core.delete_namespaced_secret, item.metadata.name)
+        except ApiException:
+            log.exception("could not prune old secrets of app %s", app_name)
+
+    # ── 套用 ───────────────────────────────────────────────────────────
+
+    def apply(self, target: AppTarget, *, timeout_seconds: int) -> None:
+        """把 target 寫進 k3s（不等它上線）。順序：網路規則 → Deployment → Service → Ingress。"""
+        name = resource_name(target.name)
+        try:
+            egress = self.render_egress(target, extra_deny=self._node_networks())
+            if egress is None:
+                self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
+            else:
+                self._upsert(egress, self.net.create_namespaced_network_policy,
+                             self.net.replace_namespaced_network_policy)
+            self._upsert(self.render_deployment(target, timeout_seconds=timeout_seconds),
+                         self.apps.create_namespaced_deployment, self.apps.replace_namespaced_deployment)
+            # Service 的 clusterIP 是 k3s 指派、不能改，所以用 patch 不用整份取代。
+            self._upsert(self.render_service(target), self.core.create_namespaced_service,
+                         self.core.patch_namespaced_service)
+            if target.spec.get("expose") == "public":
+                self._upsert(self.render_ingress(target), self.net.create_namespaced_ingress,
+                             self.net.replace_namespaced_ingress)
+            else:
+                self._delete(self.net.delete_namespaced_ingress, name)
+        except ApiException as exc:
+            raise RolloutFailed(f"k3s rejected the resources: {exc.status} {_reason(exc)}",
+                                stage="APPLY") from exc
+
+    def _upsert(self, body: dict, create, update) -> None:
+        try:
+            create(self.namespace, body)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+            update(body["metadata"]["name"], self.namespace, body)
+
+    def _delete(self, delete, name: str) -> None:
+        try:
+            delete(name, self.namespace)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    # ── 等上線 ─────────────────────────────────────────────────────────
+
+    def wait_rollout(self, target: AppTarget, *, timeout_seconds: int,
+                     fail_fast: bool = True) -> dict[str, Any] | None:
+        """等這次部署的 Pod 全部就緒、舊的收完。失敗拋 RolloutFailed（stage ROLLOUT / MCP）。
+
+        `fail_fast`：看到拉不到 image、一直重啟、MCP 檢查一直不過就立刻判失敗。
+        退回舊版時關掉 —— 舊 Pod 的重啟次數是以前累積的。
+        回傳 MCP 檢查的摘要（`type = mcp` 且這次真的檢查過才有）。
+        """
+        name = resource_name(target.name)
+        deadline = time.monotonic() + timeout_seconds
+        mcp_failing: dict[str, float] = {}
+        mcp_result: dict[str, Any] | None = None
+        while True:
+            deployment = self.apps.read_namespaced_deployment(name, self.namespace)
+            if fail_fast:
+                self._check_pods(target)
+            if target.mcp_path:
+                mcp_result = self._verify_mcp_pods(target, mcp_failing, fail_fast=fail_fast) or mcp_result
+            status = deployment.status
+            wanted = int(deployment.spec.replicas or 0)
+            for condition in status.conditions or []:
+                if condition.type == "Progressing" and condition.reason == "ProgressDeadlineExceeded":
+                    raise RolloutFailed(
+                        f"the new version did not become ready within {timeout_seconds} seconds",
+                        stage="ROLLOUT", details=self._pod_details(target))
+            if ((status.observed_generation or 0) >= (deployment.metadata.generation or 0)
+                    and int(status.updated_replicas or 0) == wanted
+                    and int(status.available_replicas or 0) == wanted
+                    and int(status.replicas or 0) == wanted):
+                return mcp_result
+            if time.monotonic() >= deadline:
+                raise RolloutFailed(
+                    f"the new version did not become ready within {timeout_seconds} seconds",
+                    stage="ROLLOUT", details=self._pod_details(target))
+            time.sleep(2)
+
+    # ── MCP 檢查 ───────────────────────────────────────────────────────
+
+    def _verify_mcp_pods(self, target: AppTarget, failing: dict[str, float], *,
+                         fail_fast: bool) -> dict[str, Any] | None:
+        """這次部署裡健康檢查已經過、MCP 還沒過的 Pod：打一次，過了就放行。回傳最後一次通過的摘要。"""
+        from apps.sandbox.mcp_probe import McpCheckFailed
+
+        result = None
+        for pod in self._pods(target):
+            if not _containers_ready(pod) or _gate_passed(pod):
+                continue
+            pod_name = pod.metadata.name
+            try:
+                result = self.check_mcp(pod)
+            except McpCheckFailed as exc:
+                first = failing.setdefault(pod_name, time.monotonic())
+                log.info("mcp check of pod %s not passing yet: %s", pod_name, exc)
+                if fail_fast and time.monotonic() - first >= MCP_CHECK_GRACE_SECONDS:
+                    raise RolloutFailed(
+                        f"the new version passed its health check but does not speak MCP at "
+                        f"{target.mcp_path}: {exc}", stage="MCP",
+                        details={**self._pod_details(target), "mcp": exc.details}) from exc
+                continue
+            try:
+                self._pass_gate(pod_name)
+            except ApiException as exc:
+                raise RolloutFailed(f"the MCP check passed but k3s refused to mark the pod ready: {exc.status} "
+                                    f"{_reason(exc)} (does the worker role allow pods/status?)",
+                                    stage="MCP") from exc
+            failing.pop(pod_name, None)
+        return result
+
+    def check_mcp(self, pod) -> dict[str, Any]:
+        """經過 API server 的 Pod proxy 對這個 Pod 做 MCP 檢查（Pod 還沒接流量也打得到）。"""
+        from apps.sandbox import mcp_probe
+
+        path = (pod.metadata.annotations or {}).get(MCP_PATH_ANNOTATION) or DEFAULT_MCP_PATH
+        port = next((p.container_port for c in pod.spec.containers if c.name == APP_CONTAINER
+                     for p in c.ports or [] if p.name == "http"), None)
+        if port is None:
+            raise mcp_probe.McpCheckFailed("the pod has no http port", step="connect")
+        resource = f"/api/v1/namespaces/{self.namespace}/pods/{pod.metadata.name}:{port}/proxy{path}"
+
+        def send(method: str, headers: dict[str, str], body: bytes | None) -> mcp_probe.Reply:
+            _, url, all_headers, _, _ = self._api_client.param_serialize(
+                method=method, resource_path=resource, header_params=dict(headers), auth_settings=["BearerToken"])
+            try:
+                raw = self._api_client.rest_client.pool_manager.request(
+                    method, url, body=body, headers=all_headers, preload_content=False,
+                    timeout=urllib3.Timeout(connect=5, read=15),
+                    redirect=False, retries=False)
+            except Exception as exc:  # noqa: BLE001 —— 連不上、逾時
+                raise mcp_probe.McpCheckFailed(f"could not reach the pod: {type(exc).__name__}",
+                                               step="connect") from exc
+            headers_out = {k.lower(): v for k, v in raw.headers.items()}
+            def close() -> None:
+                raw.close()  # 不重用：SSE 可能沒讀完
+                raw.release_conn()
+
+            return mcp_probe.Reply(status=raw.status, headers=headers_out, chunks=raw.stream(16 * 1024),
+                                   close=close)
+
+        return mcp_probe.check(send, path=path)
+
+    def _pass_gate(self, pod_name: str) -> None:
+        from datetime import UTC, datetime
+
+        self.core.patch_namespaced_pod_status(
+            pod_name, self.namespace,
+            {"status": {"conditions": [{
+                "type": MCP_GATE, "status": "True", "reason": "McpCheckPassed",
+                "message": "initialize and tools/list answered correctly",
+                "lastTransitionTime": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }]}},
+            _content_type="application/strategic-merge-patch+json")
+
+    def pending_mcp_pods(self) -> list:
+        """健康檢查過了、MCP 還沒過的 Pod（全部 MCP Application）。"""
+        pods = self.core.list_namespaced_pod(self.namespace, label_selector=f"{TYPE_LABEL}=mcp").items
+        return [pod for pod in pods if pod.metadata.deletion_timestamp is None
+                and _containers_ready(pod) and not _gate_passed(pod)]
+
+    def reconcile_mcp_gates(self, pods: list, live_deployments: set[str]) -> int:
+        """部署之外冒出來的 MCP Pod（被重排、刪掉重建）補做檢查，過了才接流量。回傳放行了幾個。
+
+        `live_deployments`：線上版本的部署 id。這些 Pod 是線上版本的替身，馬上檢查；
+        其他的（部署中的新版本）留給 wait_rollout，除非健康檢查過了很久還沒人處理（worker 中途掛掉）。
+        """
+        from apps.sandbox.mcp_probe import McpCheckFailed
+
+        passed = 0
+        now = time.time()
+        for pod in pods:
+            deployment_id = (pod.metadata.labels or {}).get(DEPLOYMENT_LABEL)
+            since = _containers_ready_since(pod)
+            if deployment_id not in live_deployments and (since is None or now - since < MCP_RECONCILE_AFTER_SECONDS):
+                continue
+            try:
+                self.check_mcp(pod)
+            except McpCheckFailed as exc:
+                log.warning("mcp check of pod %s failed; it stays out of traffic: %s", pod.metadata.name, exc)
+                continue
+            self._pass_gate(pod.metadata.name)
+            passed += 1
+            log.info("mcp check passed for pod %s; it now takes traffic", pod.metadata.name)
+        return passed
+
+    def _pods(self, target: AppTarget) -> list:
+        return self.core.list_namespaced_pod(
+            self.namespace, label_selector=f"{DEPLOYMENT_LABEL}={target.deployment_id}").items
+
+    def _check_pods(self, target: AppTarget) -> None:
+        for pod in self._pods(target):
+            for status in pod.status.init_container_statuses or []:
+                terminated = status.state.terminated if status.state else None
+                if status.name == "netguard" and terminated is not None and terminated.exit_code != 0:
+                    raise RolloutFailed("network isolation could not be confirmed, so the app was not started",
+                                        stage="ROLLOUT", details=self._pod_details(target))
+            for status in pod.status.container_statuses or []:
+                waiting = status.state.waiting if status.state else None
+                if waiting is not None and waiting.reason in _FATAL_WAITING:
+                    raise RolloutFailed(
+                        f"{_FATAL_WAITING[waiting.reason]}（{waiting.reason}）: {(waiting.message or '')[:300]}",
+                        stage="ROLLOUT", details=self._pod_details(target))
+                if int(status.restart_count or 0) >= MAX_RESTARTS_DURING_ROLLOUT:
+                    raise RolloutFailed(
+                        f"the container restarted {status.restart_count} times while starting",
+                        stage="ROLLOUT", details=self._pod_details(target))
+
+    def _pod_details(self, target: AppTarget) -> dict[str, Any]:
+        """失敗時附上的線索：每個 Pod 的狀態、上次結束原因（例 OOMKilled）、最後幾行 log。"""
+        pods = []
+        for pod in self._pods(target)[:3]:
+            app = next((s for s in pod.status.container_statuses or [] if s.name == APP_CONTAINER), None)
+            last = app.last_state.terminated if app is not None and app.last_state else None
+            waiting = app.state.waiting if app is not None and app.state else None
+            pods.append({
+                "pod": pod.metadata.name,
+                "phase": pod.status.phase,
+                "ready": bool(app and app.ready),
+                "restarts": int(app.restart_count) if app else 0,
+                "waiting": waiting.reason if waiting else None,
+                "last_exit": None if last is None else {"code": last.exit_code, "reason": last.reason},
+                "log_tail": self._log_tail(pod.metadata.name, previous=last is not None),
+            })
+        return {"pods": pods}
+
+    def _log_tail(self, pod_name: str, *, previous: bool) -> str:
+        """一直重啟的容器，「上一次」的 log 常常已經被換掉（實測回 `unable to retrieve…`）；
+        不帶 previous 時 k3s 會給最近一次結束的那份。所以先讀目前的，沒有才讀上一次的。"""
+        for prev in ((False, True) if previous else (False,)):
+            try:
+                text = self.core.read_namespaced_pod_log(
+                    pod_name, self.namespace, container=APP_CONTAINER, previous=prev, tail_lines=20) or ""
+            except ApiException:
+                continue
+            if text.strip() and not text.startswith("unable to retrieve"):
+                return text[-2000:]
+        return ""
+
+    # ── 查看（狀態、log）──────────────────────────────────────────────
+
+    def status(self, app_name: str) -> dict[str, Any]:
+        """k3s 上現在的樣子：副本數、每個 Pod、最近的警告。沒部署過就是空的。"""
+        name = resource_name(app_name)
+        try:
+            deployment = self.apps.read_namespaced_deployment(name, self.namespace)
+            dstatus = deployment.status
+            counts = {"replicas": int(deployment.spec.replicas or 0),
+                      "ready_replicas": int(dstatus.ready_replicas or 0),
+                      "updated_replicas": int(dstatus.updated_replicas or 0)}
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            counts = {"replicas": 0, "ready_replicas": 0, "updated_replicas": 0}
+        pods = self.core.list_namespaced_pod(self.namespace, label_selector=f"{APP_LABEL}={app_name}").items
+        replica_sets = self.apps.list_namespaced_replica_set(
+            self.namespace, label_selector=f"{APP_LABEL}={app_name}").items
+        # 只用 `app-<name>-` 當前綴會撞到名字較長的其他 app（`app-<name>-x-…`），所以用這個 app 的
+        # ReplicaSet 名稱（帶雜湊）當前綴：已經被收掉的 Pod（例 剛才失敗那版）的警告也找得到。
+        rs_names = {rs.metadata.name for rs in replica_sets}
+        prefixes = tuple(f"{rs}-" for rs in rs_names)
+        names = {name} | rs_names | {pod.metadata.name for pod in pods}
+        events = [e for e in self.core.list_namespaced_event(self.namespace, field_selector="type=Warning").items
+                  if e.involved_object and (e.involved_object.name in names
+                                            or (prefixes and e.involved_object.name.startswith(prefixes)))]
+        events.sort(key=lambda e: _event_time(e) or "", reverse=True)
+        return {
+            **counts,
+            "pods": [self._pod_status(pod) for pod in sorted(pods, key=lambda p: p.metadata.name)],
+            "events": [{
+                "type": e.type, "reason": e.reason, "message": (e.message or "")[:1000],
+                "object": f"{e.involved_object.kind}/{e.involved_object.name}",
+                "count": int(e.count or 1), "last_seen": _event_time(e),
+            } for e in events[:20]],
+        }
+
+    @staticmethod
+    def _pod_status(pod) -> dict[str, Any]:
+        app = next((s for s in pod.status.container_statuses or [] if s.name == APP_CONTAINER), None)
+        last = app.last_state.terminated if app is not None and app.last_state else None
+        waiting = app.state.waiting if app is not None and app.state else None
+        running = app.state.running if app is not None and app.state else None
+        revision = (pod.metadata.annotations or {}).get(REVISION_ANNOTATION)
+        return {
+            "pod": pod.metadata.name,
+            "revision": int(revision) if revision and revision.isdigit() else None,
+            "deployment_id": (pod.metadata.labels or {}).get(DEPLOYMENT_LABEL),
+            "phase": pod.status.phase,
+            "ready": bool(app and app.ready),
+            "restarts": int(app.restart_count) if app else 0,
+            "waiting": waiting.reason if waiting else None,
+            "last_exit": None if last is None else {"code": last.exit_code, "reason": last.reason},
+            "started_at": _iso(running.started_at) if running else None,
+            # MCP 檢查：null = 這個 Pod 不用檢查（不是 mcp 類型）。
+            "mcp_ready": _gate_passed(pod) if (pod.metadata.labels or {}).get(TYPE_LABEL) == "mcp" else None,
+        }
+
+    def logs(self, app_name: str, *, tail: int, since_seconds: int | None, previous: bool,
+             pod: str | None = None) -> list[dict[str, Any]] | None:
+        """每個 Pod 最後 `tail` 行（帶時間戳）。指定的 `pod` 不屬於這個 app → None。"""
+        pods = self.core.list_namespaced_pod(self.namespace, label_selector=f"{APP_LABEL}={app_name}").items
+        pods.sort(key=lambda p: p.metadata.name)
+        if pod is not None:
+            pods = [p for p in pods if p.metadata.name == pod]
+            if not pods:
+                return None
+        out = []
+        for item in pods[:MAX_LOG_PODS]:
+            revision = (item.metadata.annotations or {}).get(REVISION_ANNOTATION)
+            entry: dict[str, Any] = {"pod": item.metadata.name, "previous": previous,
+                                     "revision": int(revision) if revision and revision.isdigit() else None,
+                                     "text": "", "truncated": False, "error": None}
+            try:
+                kwargs: dict[str, Any] = {"container": APP_CONTAINER, "previous": previous,
+                                          "tail_lines": tail, "timestamps": True}
+                if since_seconds:
+                    kwargs["since_seconds"] = since_seconds
+                text = self.core.read_namespaced_pod_log(item.metadata.name, self.namespace, **kwargs) or ""
+                entry["truncated"] = len(text) > MAX_LOG_CHARS
+                entry["text"] = text[-MAX_LOG_CHARS:]
+            except ApiException as exc:
+                # 例 容器還沒啟動、previous 但沒有上一次。
+                entry["error"] = _reason(exc) or f"k3s returned {exc.status}"
+            out.append(entry)
+        return out
+
+    # ── 收掉 ───────────────────────────────────────────────────────────
+
+    def teardown(self, app_name: str) -> None:
+        """收掉這個 Application 的所有 k3s 資源。冪等。"""
+        name = resource_name(app_name)
+        self._delete(self.net.delete_namespaced_ingress, name)
+        self._delete(self.core.delete_namespaced_service, name)
+        try:
+            self.apps.delete_namespaced_deployment(name, self.namespace, propagation_policy="Background")
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+        self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
+        self.prune_env_secrets(app_name, keep=set())
+
+
+def _condition(pod, kind: str):
+    return next((c for c in pod.status.conditions or [] if c.type == kind), None)
+
+
+def _containers_ready(pod) -> bool:
+    condition = _condition(pod, "ContainersReady")
+    return condition is not None and condition.status == "True"
+
+
+def _containers_ready_since(pod) -> float | None:
+    condition = _condition(pod, "ContainersReady")
+    if condition is None or condition.status != "True" or condition.last_transition_time is None:
+        return None
+    return condition.last_transition_time.timestamp()
+
+
+def _gate_passed(pod) -> bool:
+    condition = _condition(pod, MCP_GATE)
+    return condition is not None and condition.status == "True"
+
+
+def _event_time(event) -> str | None:
+    value = event.last_timestamp or event.event_time or event.first_timestamp or event.metadata.creation_timestamp
+    return _iso(value)
+
+
+def _reason(exc: ApiException) -> str:
+    """k3s 的錯誤 body 是 JSON，取 message 就好，不要把整串原文丟給使用者。"""
+    import json
+
+    try:
+        return json.loads(exc.body or "{}").get("message") or exc.reason or ""
+    except (ValueError, AttributeError):
+        return exc.reason or ""

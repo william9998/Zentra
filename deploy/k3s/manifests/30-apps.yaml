@@ -1,0 +1,73 @@
+# Application（specs/application.md）：使用者自己開 port 的服務。和 agent 容器分開放，網路規則也不同：
+#   agent 容器：只准連 app 的 :8001，不接受連入。
+#   Application：接受入口（Traefik）連進來；連出預設全擋，逐個 app 開（worker 建 `app-<name>-egress`）。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: zentra-apps
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.31
+---
+# 1. 全部拒絕：連入、連出（含 DNS）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: zentra-apps
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+# 2. 只有入口（zentra-ingress namespace 的 Traefik）可以連進來。
+#    Traefik 用 hostNetwork 時來源是節點本身，k3s 的網路規則本來就放行節點自己（健康檢查也是這樣進來的）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-ingress
+  namespace: zentra-apps
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: zentra-ingress }
+---
+# worker 管 Application 的權限，只到 zentra-apps。secrets 用在私有 registry 的 pull secret 與機密快照。
+# MCP 檢查（type = mcp）：pods/proxy 經過 API server 打還沒接流量的新 Pod，pods/status 把就緒條件設成 True。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zentra-worker
+  namespace: zentra-apps
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "services", "events", "secrets"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["pods/status"]
+  verbs: ["get", "patch"]
+- apiGroups: [""]
+  resources: ["pods/proxy"]
+  verbs: ["get", "create", "delete"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["ingresses", "networkpolicies"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zentra-worker
+  namespace: zentra-apps
+subjects:
+- kind: ServiceAccount
+  name: zentra-worker
+  namespace: zentra-agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: zentra-worker

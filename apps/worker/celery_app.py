@@ -9,7 +9,8 @@ celery_app = Celery(
     "zentra",
     broker=_settings.redis_url,     # ADR-0005：broker 與 result 都是 Redis，不用 RabbitMQ
     backend=_settings.redis_url,
-    include=["apps.worker.tasks.run", "apps.worker.tasks.build", "apps.worker.tasks.container"],
+    include=["apps.worker.tasks.run", "apps.worker.tasks.build", "apps.worker.tasks.container",
+             "apps.worker.tasks.applications"],
 )
 
 celery_app.conf.update(
@@ -27,6 +28,12 @@ celery_app.conf.update(
         "zentra.version.retire": {"queue": "q.build"},
         "zentra.container.drain_other_versions": {"queue": "q.build"},
         "zentra.container.k3s_snapshot": {"queue": "q.build"},
+        # Application（specs/application.md）：要連 k3s、會等新版本上線，跟發布一樣慢。
+        "zentra.app.deploy": {"queue": "q.build"},
+        "zentra.app.teardown": {"queue": "q.build"},
+        "zentra.app.sweep": {"queue": "q.build"},
+        "zentra.app.inspect": {"queue": "q.build"},
+        "zentra.app.mcp_gates": {"queue": "q.build"},
     },
     timezone="UTC",
     enable_utc=True,
@@ -39,6 +46,16 @@ celery_app.conf.update(
     beat_schedule={
         "sweep-idle-containers": {
             "task": "zentra.container.sweep_idle",
+            "schedule": 60.0,
+            "options": {"queue": "q.build"},
+        },
+        "application-mcp-gates": {
+            "task": "zentra.app.mcp_gates",
+            "schedule": 5.0,
+            "options": {"queue": "q.build", "expires": 5},
+        },
+        "sweep-application-deployments": {
+            "task": "zentra.app.sweep",
             "schedule": 60.0,
             "options": {"queue": "q.build"},
         },

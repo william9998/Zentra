@@ -15,11 +15,15 @@ mounts: []
 containerd:
   system: false
   user: false
-# 主機上已有別的 k3s VM 占用 6443，這台用 16443。
+# 主機上已有別的 k3s VM 占用 6443，這台用 16443。改了這裡，既有的 VM 要關機改設定才生效（up.sh 有處理 18080 這條）。
 portForwards:
 - guestPort: 16443
   hostIP: 127.0.0.1
   hostPort: 16443
+# Application 的入口（Traefik，manifests/40-ingress.yaml）。只轉到主機的 loopback。
+- guestPort: 18080
+  hostIP: 127.0.0.1
+  hostPort: 18080
 - guestPortRange: [1, 65535]
   ignore: true
 provision:

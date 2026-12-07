@@ -54,6 +54,36 @@ class AgentSourceType(StrEnum):
     OCI_IMAGE = "OCI_IMAGE"
 
 
+class ApplicationType(StrEnum):
+    """Application 做什麼（specs/application.md）。只是範本與顯示用；網路怎麼進來看 `spec.expose`。
+
+    CronJob / ETL / Worker 是下一階段（roadmap P1）。
+    """
+
+    API = "api"
+    MCP = "mcp"
+    AGENT = "agent"
+
+
+class DeploymentStatus(StrEnum):
+    """一次部署（specs/application.md）。
+
+    PENDING → IN_PROGRESS → ┬→ SUCCEEDED
+                            ├→ FAILED（新版沒上線，留在舊版）
+    PENDING ────────────────┴→ SUPERSEDED（還沒開始就有更新的部署進來）
+    """
+
+    PENDING = "PENDING"
+    IN_PROGRESS = "IN_PROGRESS"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    SUPERSEDED = "SUPERSEDED"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {self.SUCCEEDED, self.FAILED, self.SUPERSEDED}
+
+
 class ErrorCode(StrEnum):
     """錯誤 code 枚舉（specs/api.md）。要加先改 spec。"""
 
@@ -78,6 +108,8 @@ class ErrorCode(StrEnum):
     #: HTTP 502，可重試。與 EGRESS_BLOCKED 的分界是「該不該重試」。
     EGRESS_FAILED = "EGRESS_FAILED"
     USER_CODE_ERROR = "USER_CODE_ERROR"
+    #: Application 的新版本沒能上線（`details.stage` ∈ CONFIG / APPLY / ROLLOUT）。只出現在部署的 `error`。
+    DEPLOYMENT_FAILED = "DEPLOYMENT_FAILED"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
 

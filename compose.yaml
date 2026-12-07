@@ -115,6 +115,12 @@ services:
       #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
       # ⚠️ 換掉它，既有的 agent 憑證全部解不開 —— 它就是那些憑證的鎖。
       ZENTRA_SECRET_KEY: ${ZENTRA_SECRET_KEY:-}
+      # /v1 的管理者 token（apps/api/auth.py）。空 = /v1 全開（舊行為）。
+      # 主機的 8000 對外可連，或 CI 要從別台呼叫部署 API 時一定要設。只放 app，worker 不需要。
+      ZENTRA_ADMIN_TOKEN: ${ZENTRA_ADMIN_TOKEN:-}
+      # Application 的加密鑰匙：私有 registry 憑證與 Application 機密（specs/application.md）。worker 也要同一把。
+      # 和 ZENTRA_SECRET_KEY 分開，worker 才不必拿到能解 LLM 金鑰的那把。舊名 ZENTRA_REGISTRY_SECRET_KEY 照樣認得。
+      ZENTRA_APPS_SECRET_KEY: ${ZENTRA_APPS_SECRET_KEY:-${ZENTRA_REGISTRY_SECRET_KEY:-}}
     # .env 是選用的。要用 LLM 就在 .env 放 ZENTRA_LLM_API_KEY —— 放這裡是對的，
     # 它只會被 app 讀到。**絕對不要**把它加進下面 worker 的 environment。
     env_file:
@@ -162,6 +168,12 @@ services:
       INTERNAL_REGISTRY_URL: ${INTERNAL_REGISTRY_URL:-http://registry:5000}
       # Path only. Credential bytes are a read-only compose secret below.
       ZENTRA_REGISTRY_AUTH_FILE: /run/secrets/zentra_registry_auth
+      # 解私有 registry 憑證與 Application 機密、建 k3s Secret 用。和 app 同一把；不是 ZENTRA_SECRET_KEY。
+      ZENTRA_APPS_SECRET_KEY: ${ZENTRA_APPS_SECRET_KEY:-${ZENTRA_REGISTRY_SECRET_KEY:-}}
+      # worker 也讀 .env（下面的 env_file），所以 .env 裡的金鑰本來會一起進來。
+      # 這兩把只有 app 能用：worker 解得開就等於能讀 Agent 的 LLM 金鑰與機密。明確清空（這裡的值蓋過 env_file）。
+      ZENTRA_SECRET_KEY: ""
+      ZENTRA_LLM_API_KEY: ""
     # .env 是選用的：ZEN-000 沒有任何機密要放。ZEN-002 要 LLM 金鑰時再建。
     env_file:
       - path: .env

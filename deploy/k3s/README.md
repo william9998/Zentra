@@ -16,13 +16,18 @@ limactl stop zentra-k3s                                            # 關機
 | `manifests/00-namespace.yaml` | `zentra-agents`，Pod Security `restricted`（擋 root、特權、提權） |
 | `manifests/10-rbac.yaml` | worker 的身分，權限只到 `zentra-agents` |
 | `manifests/20-network.yaml` | 全部拒絕，只准連出到 `192.168.5.2:8001`（app 的容器入口，只有 `/internal/*`） |
+| `manifests/30-apps.yaml` | Application 的 `zentra-apps`：Pod Security `restricted`、預設全擋、只准入口連進來、worker 的權限（含 MCP 檢查用的 `pods/proxy`、`pods/status`；`specs/application.md`） |
+| `manifests/40-ingress.yaml` | Application 的入口：Traefik（hostNetwork，聽 VM 的 `:18080`，轉到主機 `127.0.0.1:18080`） |
 | `kubeconfig.worker` | `up.sh` 產生，gitignore；worker 用它連 k3s |
+
+Application 不看 `SANDBOX_DRIVER`：Agent 跑 Docker 模式時，Application 照樣部署到這台 k3s，只要 worker 拿得到 kubeconfig ——
+`.env` 設 `ZENTRA_KUBECONFIG_FILE=deploy/k3s/kubeconfig.worker`。舊的 VM 第一次跑新版 `up.sh` 會重開一次（加入 `18080` 轉出）。
 
 ## 網路
 
 VM 裡的 `192.168.5.2` 是主機的 `127.0.0.1`，所以 compose 發布的 port（app、postgres、redis、registry）在 VM 裡都連得到，VM 本身也通外網。
 app 有兩個入口：`:8000` 給人和外部程式（`/v1`、`/mcp`、Console），`:8001` 只有 `/internal/*`，給容器。
-Pod 只准連 `:8001`；`:8000` 沒有平台層認證，所以在網路層就不讓 Pod 碰（`apps/api/portsplit.py`）。
+Pod 只准連 `:8001`；`:8000` 是管理介面（沒設 `ZENTRA_ADMIN_TOKEN` 時沒有認證），所以在網路層就不讓 Pod 碰（`apps/api/portsplit.py`）。
 
 **主機的 `127.0.0.1:8001` 必須是 app。** 別的程式（例如 VS Code 的連接埠轉送）在主機上佔了那個 port，
 VM 連 `192.168.5.2:8001` 就會連到那個程式而不是 app。這時 Pod 會一直印 `taking work failed: ... 404`，Run 全部停在排隊。
@@ -71,7 +76,7 @@ Pod 取工作和 KEDA 問數量都會變成 401，Run 一直排隊。worker 每�
 
 ## 容器碰不到 `/v1`
 
-`/v1` 沒有平台層認證（`specs/api.md`）。以前容器的入口和 `/v1` 是同一個 port，容器裡的程式不帶憑證就能
+`/v1` 在沒設 `ZENTRA_ADMIN_TOKEN` 時沒有平台層認證（`specs/api.md`）。以前容器的入口和 `/v1` 是同一個 port，容器裡的程式不帶憑證就能
 列出所有 Agent、讀別人的 Run、啟停容器（兩種模式都是）。現在 app 開兩個入口，容器只連 `:8001`：
 
 | 從哪裡 | `:8000/v1` | `:8001/v1` | `:8001/internal/*` |
@@ -84,3 +89,5 @@ Pod 取工作和 KEDA 問數量都會變成 401，Run 一直排隊。worker 每�
 
 - 網路隔離只有一層（見上）。正式環境在主機防火牆再補一層。
 - `/workspace` 是記憶體型暫存空間，k3s 不能設 `noexec`，裡面的檔案可以執行。根目錄照樣唯讀。
+
+已經架好的叢集更新 manifests 後重跑 `./up.sh`（或 `kubectl apply -f deploy/k3s/manifests/`）：例 MCP 檢查需要新加的權限，沒套用會失敗在 stage `MCP`。

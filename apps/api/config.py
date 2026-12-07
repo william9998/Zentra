@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse, urlunparse
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     # app 開兩個入口（apps/api/serve.py、apps/api/portsplit.py）：
     #   public_port  —— `/v1`、`/mcp`、Console。給人和外部程式。
     #   gateway_port —— 只有 `/internal/*`。給容器（和 registry 的通知）。
-    # 容器只准連 gateway_port，所以碰不到沒有平台層認證的 `/v1`。
+    # 容器只准連 gateway_port，所以碰不到 `/v1`（管理介面，見 apps/api/auth.py）。
     public_port: int = Field(default=8000, validation_alias="APP_PORT")
     gateway_port: int = Field(default=8001, validation_alias="GATEWAY_PORT")
     #: Docker 模式沙盒網段。從這個網段連進 public_port 的請求一律拒絕
@@ -84,6 +84,35 @@ class Settings(BaseSettings):
     k3s_netguard_image: str = Field(
         default="docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec",
         validation_alias="K3S_NETGUARD_IMAGE")
+
+    # ── 管理者認證（apps/api/auth.py）───────────────────────────────────
+    #: `/v1` 管理操作要帶的 token。空字串 = 不啟用（`/v1` 全開，舊行為）。只放 app 的環境變數。
+    admin_token: str = Field(default="", validation_alias="ZENTRA_ADMIN_TOKEN")
+
+    # ── Application（specs/application.md）：使用者自己開 port 的服務，只跑在 k3s ──
+    #: Application 放在這個 namespace，和 agent 容器（k3s_namespace）分開，網路規則也分開。
+    apps_namespace: str = Field(default="zentra-apps", validation_alias="APPS_NAMESPACE")
+    #: 對外網址 = `{scheme}://{名稱}.{domain}:{port}`。`*.localhost` 在瀏覽器與 curl 都直接指回本機，
+    #: 開發時不用設 DNS。正式環境換成自己的網域（DNS 要把 `*.<domain>` 指到入口）。
+    apps_domain: str = Field(default="apps.localhost", validation_alias="APPS_DOMAIN")
+    apps_public_scheme: str = Field(default="http", validation_alias="APPS_PUBLIC_SCHEME")
+    #: 入口在主機上的 port（deploy/k3s/lima.yaml 轉出來的）。0 = 用 scheme 的預設 port，網址不帶 port。
+    apps_public_port: int = Field(default=18080, validation_alias="APPS_PUBLIC_PORT")
+    apps_ingress_class: str = Field(default="zentra", validation_alias="APPS_INGRESS_CLASS")
+    apps_max_replicas: int = Field(default=3, validation_alias="APPS_MAX_REPLICAS")
+    #: 一次部署最多等多久新版本上線（秒），超過就算失敗、留在舊版。含拉 image。
+    apps_rollout_timeout_seconds: int = Field(default=300, validation_alias="APPS_ROLLOUT_TIMEOUT_SECONDS")
+    #: Application 用的加密鑰匙（Fernet）：私有 registry 憑證、Application 的機密。app 加密、worker 解密
+    #: （建 k3s 的 pull secret 與注入容器的 Secret）。
+    #: 刻意和 ZENTRA_SECRET_KEY 分開：worker 拿得到這把，但不該解得開 Agent 的 LLM 金鑰。
+    #: 空 = 不能存 registry 憑證與機密。舊名 ZENTRA_REGISTRY_SECRET_KEY 照樣認得。
+    apps_secret_key: str = Field(
+        default="", validation_alias=AliasChoices("ZENTRA_APPS_SECRET_KEY", "ZENTRA_REGISTRY_SECRET_KEY"))
+    #: 不管使用者的連外規則怎麼寫，都連不到的網段：主機（postgres / redis / app 都在 192.168.5.2）、
+    #: k3s 的 Pod 與 Service 網段、雲端 metadata。逗號分隔。
+    apps_egress_deny_cidrs: str = Field(
+        default="192.168.5.2/32,10.42.0.0/16,10.43.0.0/16,169.254.0.0/16",
+        validation_alias="APPS_EGRESS_DENY_CIDRS")
 
     # SPEC §10：Run 最長 15 分鐘硬上限
     run_timeout_seconds: int = 900
