@@ -920,6 +920,26 @@ function viewDeploymentFailure(raw) {
       lastExit: pod.last_exit ? { code: pod.last_exit.code, reason: pod.last_exit.reason } : null,
       logTail: typeof pod.log_tail === 'string' ? pod.log_tail : '',
     })) : [],
+    // MCP 檢查沒過時：哪一步、對方回了什麼。
+    mcp: details.mcp && typeof details.mcp === 'object' ? {
+      step: details.mcp.step,
+      httpStatus: details.mcp.http_status ?? null,
+      body: details.mcp.body || details.mcp.result || details.mcp.error || details.mcp.tool || '',
+    } : null,
+  };
+}
+
+function viewMcpCheck(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    path: raw.path,
+    authRequired: raw.auth_required === true,
+    protocolVersion: raw.protocol_version,
+    serverName: raw.server ? raw.server.name : null,
+    serverVersion: raw.server ? raw.server.version : null,
+    toolCount: raw.tool_count ?? null,
+    tools: Array.isArray(raw.tools) ? raw.tools : null,
+    moreTools: raw.more_tools === true,
   };
 }
 
@@ -933,6 +953,7 @@ function viewDeployment(raw) {
     previousRevision: raw.previous_revision,
     status: raw.status,
     error: viewDeploymentFailure(raw.error),
+    mcpCheck: viewMcpCheck(raw.mcp_check),
     actor: raw.actor,
     createdAt: toDate(raw.created_at),
     startedAt: toDate(raw.started_at),
@@ -971,6 +992,7 @@ export async function getApplication(ref) {
 export async function createApplication(values) {
   const spec = { port: values.port };
   if (values.healthPath) spec.health_path = values.healthPath;
+  if (values.type === 'mcp' && values.mcpPath) spec.mcp_path = values.mcpPath;
   const body = { name: values.name, type: values.type, spec };
   if (values.description) body.description = values.description;
   return viewApplication(await req('/applications', jsonPost(body)));
@@ -1051,6 +1073,8 @@ export async function getAppStatus(ref) {
       revision: pod.revision,
       phase: pod.phase,
       ready: pod.ready === true,
+      // null = 不用 MCP 檢查；false = 健康檢查過了、MCP 還沒過，不接流量。
+      mcpReady: typeof pod.mcp_ready === 'boolean' ? pod.mcp_ready : null,
       restarts: pod.restarts,
       waiting: pod.waiting,
       lastExit: pod.last_exit ? { code: pod.last_exit.code, reason: pod.last_exit.reason } : null,

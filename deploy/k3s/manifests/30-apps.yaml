@@ -34,7 +34,8 @@ spec:
     - namespaceSelector:
         matchLabels: { kubernetes.io/metadata.name: zentra-ingress }
 ---
-# worker 管 Application 的權限，只到 zentra-apps。secrets 用在私有 registry 的 pull secret。
+# worker 管 Application 的權限，只到 zentra-apps。secrets 用在私有 registry 的 pull secret 與機密快照。
+# MCP 檢查（type = mcp）：pods/proxy 經過 API server 打還沒接流量的新 Pod，pods/status 把就緒條件設成 True。
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -44,6 +45,12 @@ rules:
 - apiGroups: [""]
   resources: ["pods", "pods/log", "services", "events", "secrets"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["pods/status"]
+  verbs: ["get", "patch"]
+- apiGroups: [""]
+  resources: ["pods/proxy"]
+  verbs: ["get", "create", "delete"]
 - apiGroups: ["apps"]
   resources: ["deployments", "replicasets"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

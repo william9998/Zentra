@@ -7,7 +7,7 @@ import {
   ApiError, deployApplication, isDeploymentDone, listDeployments, listRevisions, rollbackApplication,
 } from '../api.js';
 import { createErrorBox, createTimers, el, formatDateTime } from '../dom.js';
-import { failureNode, imageNode, statusNode } from './app-common.js';
+import { failureNode, imageNode, mcpCheckText, statusNode } from './app-common.js';
 
 const POLL_MS = 3000;
 
@@ -93,6 +93,7 @@ export function mount(root, props = {}) {
       }
       row.appendChild(actions);
       deployList.appendChild(row);
+      if (d.mcpCheck) deployList.appendChild(el('p', 'field-hint text-break', mcpCheckText(d.mcpCheck)));
       if (d.error && expanded.has(d.deploymentId)) deployList.appendChild(failureNode(d.error));
     }
   };

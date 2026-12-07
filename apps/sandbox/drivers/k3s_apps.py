@@ -10,6 +10,16 @@
 | NetworkPolicy `app-<name>-egress` | 使用者允許的連出網段（有規則才有；namespace 預設全擋） |
 | Secret `app-<name>-env-<部署 id>` | `spec.secrets` 的值（有引用才有）。每次部署一份、建了就不改（immutable） |
 
+## MCP 檢查（`type = mcp`）
+
+Pod 多一道就緒條件（readiness gate `zentra.io/mcp-ready`）：健康檢查過了還不夠，要平台經過 API server 的
+Pod proxy 實際打過 `initialize` / `tools/list`（`apps/sandbox/mcp_probe.py`）、把條件設成 True，Pod 才接流量。
+所以新版不會講 MCP 時，流量一直留在舊版，舊版也不會被收掉。
+
+- 部署時 `wait_rollout` 檢查新 Pod：健康檢查過了之後 `MCP_CHECK_GRACE_SECONDS` 內還不通過 → 失敗（stage `MCP`）。
+- 之後才冒出來的 Pod（被重排、刪掉重建）由 worker 每 5 秒的 `reconcile_mcp_gates` 補檢查，
+  不然它永遠不會接流量。
+
 機密每次部署凍結一份：新版失敗退回舊版時，舊版拿回的是**它當時的值**，不是剛換的新值。
 上線結束後只留線上那次部署的一份，其餘刪掉。
 
@@ -32,6 +42,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+import urllib3
 from kubernetes import client as k8s
 from kubernetes import config as k8s_config
 from kubernetes.client.rest import ApiException
@@ -43,6 +54,15 @@ APP_LABEL = "zentra.io/app"
 DEPLOYMENT_LABEL = "zentra.io/deployment-id"
 REVISION_ANNOTATION = "zentra.io/revision"
 KIND_LABEL = "zentra.io/kind"
+#: Application 的類型（api / mcp / agent），放在 Pod 上，撿漏時不用讀 DB。
+TYPE_LABEL = "zentra.io/type"
+MCP_GATE = "zentra.io/mcp-ready"
+MCP_PATH_ANNOTATION = "zentra.io/mcp-path"
+DEFAULT_MCP_PATH = "/mcp"
+#: 健康檢查過了之後，MCP 檢查最多再等這麼久（程式可能還在載入工具）。
+MCP_CHECK_GRACE_SECONDS = 30
+#: 撿漏只碰「健康檢查過了這麼久還沒通過」的 Pod：部署中的新 Pod 留給 wait_rollout 判。
+MCP_RECONCILE_AFTER_SECONDS = MCP_CHECK_GRACE_SECONDS + 30
 #: 一次最多讀幾個 Pod 的 log、每個 Pod 最多回多少字。
 MAX_LOG_PODS = 10
 MAX_LOG_CHARS = 256 * 1024
@@ -63,7 +83,7 @@ _FATAL_WAITING = {
 
 
 class RolloutFailed(Exception):
-    """新版本沒能上線。`stage` ∈ APPLY / ROLLOUT。"""
+    """新版本沒能上線。`stage` ∈ APPLY / ROLLOUT / MCP。"""
 
     def __init__(self, message: str, *, stage: str, details: dict | None = None) -> None:
         super().__init__(message)
@@ -82,6 +102,14 @@ class AppTarget:
     spec: dict[str, Any]
     #: 私有 registry 的 pull secret 名稱（`ensure_pull_secret` 建的）。公開 image 是 None。
     pull_secret: str | None = None
+    #: Application 的類型。`mcp` 會多一道 MCP 檢查。
+    app_type: str = "api"
+
+    @property
+    def mcp_path(self) -> str | None:
+        if self.app_type != "mcp":
+            return None
+        return self.spec.get("mcp_path") or DEFAULT_MCP_PATH
 
 
 def resource_name(app_name: str) -> str:
@@ -114,6 +142,7 @@ class K3sAppsDriver:
         deny_cidrs: list[str],
     ) -> None:
         api_client = k8s_config.new_client_from_config(config_file=kubeconfig)
+        self._api_client = api_client
         self.core = k8s.CoreV1Api(api_client)
         self.apps = k8s.AppsV1Api(api_client)
         self.net = k8s.NetworkingV1Api(api_client)
@@ -187,6 +216,13 @@ class K3sAppsDriver:
             "securityContext": locked_down,
         }
         labels = self._labels(target)
+        pod_labels = {**labels, DEPLOYMENT_LABEL: target.deployment_id}
+        pod_annotations = {REVISION_ANNOTATION: str(target.revision)}
+        gates: dict[str, Any] = {}
+        if target.mcp_path:
+            pod_labels[TYPE_LABEL] = "mcp"
+            pod_annotations[MCP_PATH_ANNOTATION] = target.mcp_path
+            gates["readinessGates"] = [{"conditionType": MCP_GATE}]
         return {
             "apiVersion": "apps/v1", "kind": "Deployment",
             "metadata": {"name": name, "namespace": self.namespace, "labels": labels},
@@ -198,11 +234,9 @@ class K3sAppsDriver:
                 "progressDeadlineSeconds": timeout_seconds,
                 "revisionHistoryLimit": 5,
                 "template": {
-                    "metadata": {
-                        "labels": {**labels, DEPLOYMENT_LABEL: target.deployment_id},
-                        "annotations": {REVISION_ANNOTATION: str(target.revision)},
-                    },
+                    "metadata": {"labels": pod_labels, "annotations": pod_annotations},
                     "spec": {
+                        **gates,
                         "automountServiceAccountToken": False,
                         "enableServiceLinks": False,
                         "terminationGracePeriodSeconds": 30,
@@ -397,17 +431,24 @@ class K3sAppsDriver:
 
     # ── 等上線 ─────────────────────────────────────────────────────────
 
-    def wait_rollout(self, target: AppTarget, *, timeout_seconds: int, fail_fast: bool = True) -> None:
-        """等這次部署的 Pod 全部就緒、舊的收完。失敗拋 RolloutFailed（stage ROLLOUT）。
+    def wait_rollout(self, target: AppTarget, *, timeout_seconds: int,
+                     fail_fast: bool = True) -> dict[str, Any] | None:
+        """等這次部署的 Pod 全部就緒、舊的收完。失敗拋 RolloutFailed（stage ROLLOUT / MCP）。
 
-        `fail_fast`：看到拉不到 image、一直重啟就立刻判失敗。退回舊版時關掉 —— 舊 Pod 的重啟次數是以前累積的。
+        `fail_fast`：看到拉不到 image、一直重啟、MCP 檢查一直不過就立刻判失敗。
+        退回舊版時關掉 —— 舊 Pod 的重啟次數是以前累積的。
+        回傳 MCP 檢查的摘要（`type = mcp` 且這次真的檢查過才有）。
         """
         name = resource_name(target.name)
         deadline = time.monotonic() + timeout_seconds
+        mcp_failing: dict[str, float] = {}
+        mcp_result: dict[str, Any] | None = None
         while True:
             deployment = self.apps.read_namespaced_deployment(name, self.namespace)
             if fail_fast:
                 self._check_pods(target)
+            if target.mcp_path:
+                mcp_result = self._verify_mcp_pods(target, mcp_failing, fail_fast=fail_fast) or mcp_result
             status = deployment.status
             wanted = int(deployment.spec.replicas or 0)
             for condition in status.conditions or []:
@@ -419,12 +460,119 @@ class K3sAppsDriver:
                     and int(status.updated_replicas or 0) == wanted
                     and int(status.available_replicas or 0) == wanted
                     and int(status.replicas or 0) == wanted):
-                return
+                return mcp_result
             if time.monotonic() >= deadline:
                 raise RolloutFailed(
                     f"the new version did not become ready within {timeout_seconds} seconds",
                     stage="ROLLOUT", details=self._pod_details(target))
             time.sleep(2)
+
+    # ── MCP 檢查 ───────────────────────────────────────────────────────
+
+    def _verify_mcp_pods(self, target: AppTarget, failing: dict[str, float], *,
+                         fail_fast: bool) -> dict[str, Any] | None:
+        """這次部署裡健康檢查已經過、MCP 還沒過的 Pod：打一次，過了就放行。回傳最後一次通過的摘要。"""
+        from apps.sandbox.mcp_probe import McpCheckFailed
+
+        result = None
+        for pod in self._pods(target):
+            if not _containers_ready(pod) or _gate_passed(pod):
+                continue
+            pod_name = pod.metadata.name
+            try:
+                result = self.check_mcp(pod)
+            except McpCheckFailed as exc:
+                first = failing.setdefault(pod_name, time.monotonic())
+                log.info("mcp check of pod %s not passing yet: %s", pod_name, exc)
+                if fail_fast and time.monotonic() - first >= MCP_CHECK_GRACE_SECONDS:
+                    raise RolloutFailed(
+                        f"the new version passed its health check but does not speak MCP at "
+                        f"{target.mcp_path}: {exc}", stage="MCP",
+                        details={**self._pod_details(target), "mcp": exc.details}) from exc
+                continue
+            try:
+                self._pass_gate(pod_name)
+            except ApiException as exc:
+                raise RolloutFailed(f"the MCP check passed but k3s refused to mark the pod ready: {exc.status} "
+                                    f"{_reason(exc)} (does the worker role allow pods/status?)",
+                                    stage="MCP") from exc
+            failing.pop(pod_name, None)
+        return result
+
+    def check_mcp(self, pod) -> dict[str, Any]:
+        """經過 API server 的 Pod proxy 對這個 Pod 做 MCP 檢查（Pod 還沒接流量也打得到）。"""
+        from apps.sandbox import mcp_probe
+
+        path = (pod.metadata.annotations or {}).get(MCP_PATH_ANNOTATION) or DEFAULT_MCP_PATH
+        port = next((p.container_port for c in pod.spec.containers if c.name == APP_CONTAINER
+                     for p in c.ports or [] if p.name == "http"), None)
+        if port is None:
+            raise mcp_probe.McpCheckFailed("the pod has no http port", step="connect")
+        resource = f"/api/v1/namespaces/{self.namespace}/pods/{pod.metadata.name}:{port}/proxy{path}"
+
+        def send(method: str, headers: dict[str, str], body: bytes | None) -> mcp_probe.Reply:
+            _, url, all_headers, _, _ = self._api_client.param_serialize(
+                method=method, resource_path=resource, header_params=dict(headers), auth_settings=["BearerToken"])
+            try:
+                raw = self._api_client.rest_client.pool_manager.request(
+                    method, url, body=body, headers=all_headers, preload_content=False,
+                    timeout=urllib3.Timeout(connect=5, read=15),
+                    redirect=False, retries=False)
+            except Exception as exc:  # noqa: BLE001 —— 連不上、逾時
+                raise mcp_probe.McpCheckFailed(f"could not reach the pod: {type(exc).__name__}",
+                                               step="connect") from exc
+            headers_out = {k.lower(): v for k, v in raw.headers.items()}
+            def close() -> None:
+                raw.close()  # 不重用：SSE 可能沒讀完
+                raw.release_conn()
+
+            return mcp_probe.Reply(status=raw.status, headers=headers_out, chunks=raw.stream(16 * 1024),
+                                   close=close)
+
+        return mcp_probe.check(send, path=path)
+
+    def _pass_gate(self, pod_name: str) -> None:
+        from datetime import UTC, datetime
+
+        self.core.patch_namespaced_pod_status(
+            pod_name, self.namespace,
+            {"status": {"conditions": [{
+                "type": MCP_GATE, "status": "True", "reason": "McpCheckPassed",
+                "message": "initialize and tools/list answered correctly",
+                "lastTransitionTime": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }]}},
+            _content_type="application/strategic-merge-patch+json")
+
+    def pending_mcp_pods(self) -> list:
+        """健康檢查過了、MCP 還沒過的 Pod（全部 MCP Application）。"""
+        pods = self.core.list_namespaced_pod(self.namespace, label_selector=f"{TYPE_LABEL}=mcp").items
+        return [pod for pod in pods if pod.metadata.deletion_timestamp is None
+                and _containers_ready(pod) and not _gate_passed(pod)]
+
+    def reconcile_mcp_gates(self, pods: list, live_deployments: set[str]) -> int:
+        """部署之外冒出來的 MCP Pod（被重排、刪掉重建）補做檢查，過了才接流量。回傳放行了幾個。
+
+        `live_deployments`：線上版本的部署 id。這些 Pod 是線上版本的替身，馬上檢查；
+        其他的（部署中的新版本）留給 wait_rollout，除非健康檢查過了很久還沒人處理（worker 中途掛掉）。
+        """
+        from apps.sandbox.mcp_probe import McpCheckFailed
+
+        passed = 0
+        now = time.time()
+        for pod in pods:
+            deployment_id = (pod.metadata.labels or {}).get(DEPLOYMENT_LABEL)
+            since = _containers_ready_since(pod)
+            if deployment_id not in live_deployments and (since is None or now - since < MCP_RECONCILE_AFTER_SECONDS):
+                continue
+            try:
+                self.check_mcp(pod)
+            except McpCheckFailed as exc:
+                log.warning("mcp check of pod %s failed; it stays out of traffic: %s", pod.metadata.name, exc)
+                continue
+            self._pass_gate(pod.metadata.name)
+            passed += 1
+            log.info("mcp check passed for pod %s; it now takes traffic", pod.metadata.name)
+        return passed
 
     def _pods(self, target: AppTarget) -> list:
         return self.core.list_namespaced_pod(
@@ -533,6 +681,8 @@ class K3sAppsDriver:
             "waiting": waiting.reason if waiting else None,
             "last_exit": None if last is None else {"code": last.exit_code, "reason": last.reason},
             "started_at": _iso(running.started_at) if running else None,
+            # MCP 檢查：null = 這個 Pod 不用檢查（不是 mcp 類型）。
+            "mcp_ready": _gate_passed(pod) if (pod.metadata.labels or {}).get(TYPE_LABEL) == "mcp" else None,
         }
 
     def logs(self, app_name: str, *, tail: int, since_seconds: int | None, previous: bool,
@@ -578,6 +728,27 @@ class K3sAppsDriver:
                 raise
         self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
         self.prune_env_secrets(app_name, keep=set())
+
+
+def _condition(pod, kind: str):
+    return next((c for c in pod.status.conditions or [] if c.type == kind), None)
+
+
+def _containers_ready(pod) -> bool:
+    condition = _condition(pod, "ContainersReady")
+    return condition is not None and condition.status == "True"
+
+
+def _containers_ready_since(pod) -> float | None:
+    condition = _condition(pod, "ContainersReady")
+    if condition is None or condition.status != "True" or condition.last_transition_time is None:
+        return None
+    return condition.last_transition_time.timestamp()
+
+
+def _gate_passed(pod) -> bool:
+    condition = _condition(pod, MCP_GATE)
+    return condition is not None and condition.status == "True"
 
 
 def _event_time(event) -> str | None:

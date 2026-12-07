@@ -73,7 +73,16 @@ def check_spec(spec: ApplicationSpec) -> dict[str, Any]:
                     f"{rule.cidr} is part of the platform network {blocked}, which applications can never reach",
                     422,
                     details={"field": f"spec.egress[{index}].cidr"})
-    return spec.model_dump(mode="json")
+    return spec_dict(spec)
+
+
+def spec_dict(spec: ApplicationSpec) -> dict[str, Any]:
+    """要存、要算雜湊的 spec。`mcp_path` 沒設就不放這個鍵：加這個欄位之前存的 spec 雜湊不變，
+    同 image 重新部署不會多出一個版本，舊的 Idempotency-Key 也照樣對得上。"""
+    stored = spec.model_dump(mode="json")
+    if stored.get("mcp_path") is None:
+        stored.pop("mcp_path", None)
+    return stored
 
 
 # ── 讀 ─────────────────────────────────────────────────────────────────
@@ -136,7 +145,8 @@ async def deployment_views(
             revision=revision.number, image_ref=revision.image_ref, requested_image=row.requested_image,
             previous_revision=previous.number if previous else None,
             status=DeploymentStatus(row.status), error=row.error, actor=row.actor,
-            created_at=row.created_at, started_at=row.started_at, finished_at=row.finished_at))
+            created_at=row.created_at, started_at=row.started_at, finished_at=row.finished_at,
+            mcp_check=row.mcp_check))
     return views
 
 
@@ -268,7 +278,7 @@ async def mark_deleting(conn: asyncpg.Connection, app: Application) -> Applicati
 
 def request_hash(requested_image: str, spec: ApplicationSpec | None) -> str:
     return hashlib.sha256(_canonical({
-        "image_ref": requested_image, "spec": spec.model_dump(mode="json") if spec is not None else None,
+        "image_ref": requested_image, "spec": spec_dict(spec) if spec is not None else None,
     }).encode()).hexdigest()
 
 

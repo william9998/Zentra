@@ -43,6 +43,14 @@ const FRAME = `
                  aria-describedby="app-health-hint">
           <p class="field-hint" id="app-health-hint">回 2xx 就算準備好。不填就只看 port 有沒有在聽。</p>
         </div>
+        <div class="field" data-mcp-field hidden>
+          <label for="app-mcp-path">MCP 路徑<span class="field-optional">選填</span></label>
+          <input type="text" id="app-mcp-path" autocomplete="off" spellcheck="false" placeholder="/mcp"
+                 aria-describedby="app-mcp-path-hint">
+          <p class="field-hint" id="app-mcp-path-hint">
+            Streamable HTTP 的路徑，不填 = /mcp。每次部署平台會實際打 initialize 和 tools/list，過了新版才接流量。
+          </p>
+        </div>
       </div>
       <div class="field">
         <label for="app-desc">說明<span class="field-optional">選填</span></label>
@@ -132,6 +140,7 @@ export function mount(root) {
         description: root.querySelector('#app-desc').value.trim(),
         port,
         healthPath: root.querySelector('#app-health').value.trim(),
+        mcpPath: root.querySelector('#app-mcp-path').value.trim(),
       });
       location.assign('/console/applications/' + encodeURIComponent(app.name));
     } catch (error) {
@@ -143,6 +152,10 @@ export function mount(root) {
     }
   };
 
+  const typeSelect = root.querySelector('#app-type');
+  const mcpField = root.querySelector('[data-mcp-field]');
+  const onType = () => { mcpField.hidden = typeSelect.value !== 'mcp'; };
+  typeSelect.addEventListener('change', onType);
   form.addEventListener('submit', onSubmit);
   render();
   load();
@@ -150,6 +163,7 @@ export function mount(root) {
   return {
     destroy() {
       form.removeEventListener('submit', onSubmit);
+      typeSelect.removeEventListener('change', onType);
       root.replaceChildren();
     },
   };

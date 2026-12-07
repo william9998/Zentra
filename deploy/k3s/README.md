@@ -16,7 +16,7 @@ limactl stop zentra-k3s                                            # 關機
 | `manifests/00-namespace.yaml` | `zentra-agents`，Pod Security `restricted`（擋 root、特權、提權） |
 | `manifests/10-rbac.yaml` | worker 的身分，權限只到 `zentra-agents` |
 | `manifests/20-network.yaml` | 全部拒絕，只准連出到 `192.168.5.2:8001`（app 的容器入口，只有 `/internal/*`） |
-| `manifests/30-apps.yaml` | Application 的 `zentra-apps`：Pod Security `restricted`、預設全擋、只准入口連進來、worker 的權限（`specs/application.md`） |
+| `manifests/30-apps.yaml` | Application 的 `zentra-apps`：Pod Security `restricted`、預設全擋、只准入口連進來、worker 的權限（含 MCP 檢查用的 `pods/proxy`、`pods/status`；`specs/application.md`） |
 | `manifests/40-ingress.yaml` | Application 的入口：Traefik（hostNetwork，聽 VM 的 `:18080`，轉到主機 `127.0.0.1:18080`） |
 | `kubeconfig.worker` | `up.sh` 產生，gitignore；worker 用它連 k3s |
 
@@ -89,3 +89,5 @@ Pod 取工作和 KEDA 問數量都會變成 401，Run 一直排隊。worker 每�
 
 - 網路隔離只有一層（見上）。正式環境在主機防火牆再補一層。
 - `/workspace` 是記憶體型暫存空間，k3s 不能設 `noexec`，裡面的檔案可以執行。根目錄照樣唯讀。
+
+已經架好的叢集更新 manifests 後重跑 `./up.sh`（或 `kubectl apply -f deploy/k3s/manifests/`）：例 MCP 檢查需要新加的權限，沒套用會失敗在 stage `MCP`。

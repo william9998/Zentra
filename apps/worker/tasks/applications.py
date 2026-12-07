@@ -10,6 +10,7 @@
 - DB 交易裡不碰 k3s（specs/db.md）：先在交易裡把狀態改成 IN_PROGRESS，交易結束才動 k3s。
 - 機密（spec.secrets）：DB 讀密文 → 交易外解開 → 建這次部署專屬的 k3s Secret → 才套用 Deployment。
   結束後只留線上那次部署的 Secret（driver 的 `prune_env_secrets`）。
+- `type = mcp`：健康檢查之外還要通過 MCP 檢查（`initialize` / `tools/list`）新版才接流量，結果存進 `mcp_check`。
 - 同一筆部署可能被派好幾次（api 一次、每分鐘撿漏又一次）。Redis 的認領鍵 `app_deploy:{id}` 保證只有一個任務在處理它；
   其他的直接結束。worker 中途掛掉時認領鍵留著，等「上線上限 + 5 分鐘」後撿漏把它收成 FAILED。
 """
@@ -97,11 +98,12 @@ def _revision(conn, revision_id: uuid.UUID) -> ApplicationRevision:
     return ApplicationRevision.from_row(rec)
 
 
-def _target(app_name: str, deployment_id: uuid.UUID, revision: ApplicationRevision, pull_secret: str | None):
+def _target(app_name: str, app_type: str, deployment_id: uuid.UUID, revision: ApplicationRevision,
+            pull_secret: str | None):
     from apps.sandbox.drivers.k3s_apps import AppTarget
 
     return AppTarget(name=app_name, deployment_id=str(deployment_id), revision=revision.number,
-                     image_ref=revision.image_ref, spec=revision.spec, pull_secret=pull_secret)
+                     image_ref=revision.image_ref, spec=revision.spec, pull_secret=pull_secret, app_type=app_type)
 
 
 def _pull_secret(driver, image_ref: str) -> str | None:
@@ -176,14 +178,15 @@ def _check_platform(driver, revision: ApplicationRevision) -> None:
 
 
 def _finish(deployment_id: uuid.UUID, status: DeploymentStatus, *, error: dict | None = None,
-            live_revision_id: uuid.UUID | None = None) -> None:
+            live_revision_id: uuid.UUID | None = None, mcp_check: dict | None = None) -> None:
     from psycopg.types.json import Jsonb
 
     with db.transaction() as conn:
         rec = conn.execute(
-            "UPDATE application_deployments SET status = %(status)s, error = %(error)s, finished_at = now() "
-            "WHERE id = %(id)s RETURNING application_id",
-            {"id": deployment_id, "status": status.value, "error": Jsonb(error) if error else None}).fetchone()
+            "UPDATE application_deployments SET status = %(status)s, error = %(error)s, finished_at = now(), "
+            "mcp_check = %(mcp)s WHERE id = %(id)s RETURNING application_id",
+            {"id": deployment_id, "status": status.value, "error": Jsonb(error) if error else None,
+             "mcp": Jsonb(mcp_check) if mcp_check else None}).fetchone()
         if rec is not None and live_revision_id is not None:
             # 上線成功：這個版本的 spec 也成為之後「只帶 image」的部署要用的 spec。
             conn.execute(
@@ -254,6 +257,7 @@ def _deploy(task, did: uuid.UUID) -> None:
                 {"app": app.id, "rev": previous.id, "s": DeploymentStatus.SUCCEEDED.value}).fetchone()
             previous_deployment = rec["id"] if rec else None
         app_name = app.name
+        app_type = app.type
 
     # ── 2. 動 k3s（交易外）──────────────────────────────────────────
     from apps.sandbox.drivers.k3s_apps import RolloutFailed
@@ -269,37 +273,38 @@ def _deploy(task, did: uuid.UUID) -> None:
     try:
         _check_platform(driver, revision)
         secrets = _secret_values(revision, ciphertexts)
-        target = _target(app_name, did, revision, _pull_secret(driver, revision.image_ref))
+        target = _target(app_name, app_type, did, revision, _pull_secret(driver, revision.image_ref))
         if secrets:
             driver.ensure_env_secret(target, secrets)
         driver.apply(target, timeout_seconds=timeout)
-        driver.wait_rollout(target, timeout_seconds=timeout)
+        mcp_check = driver.wait_rollout(target, timeout_seconds=timeout)
     except RolloutFailed as exc:
         log.warning("deployment failed app=%s deployment=%s stage=%s: %s", app_name, did, exc.stage, exc)
         if exc.stage not in ("IMAGE", "CONFIG"):  # 這兩種還沒動到 k3s 的 workload，不用退
-            _restore(driver, app_name, previous, previous_deployment, timeout)
+            _restore(driver, app_name, app_type, previous, previous_deployment, timeout)
         driver.prune_env_secrets(app_name, keep_on_failure)
         _finish(did, DeploymentStatus.FAILED, error=_error(str(exc), exc.stage, exc.details))
         return
     except Exception as exc:
         log.exception("deployment crashed app=%s deployment=%s", app_name, did)
-        _restore(driver, app_name, previous, previous_deployment, timeout)
+        _restore(driver, app_name, app_type, previous, previous_deployment, timeout)
         driver.prune_env_secrets(app_name, keep_on_failure)
         _finish(did, DeploymentStatus.FAILED, error=_error(f"unexpected error: {type(exc).__name__}", "APPLY"))
         return
     driver.prune_env_secrets(app_name, {str(did)})
-    _finish(did, DeploymentStatus.SUCCEEDED, live_revision_id=revision.id)
+    _finish(did, DeploymentStatus.SUCCEEDED, live_revision_id=revision.id, mcp_check=mcp_check)
     log.info("deployment succeeded app=%s revision=%s", app_name, revision.number)
 
 
-def _restore(driver, app_name: str, previous: ApplicationRevision | None,
+def _restore(driver, app_name: str, app_type: str, previous: ApplicationRevision | None,
              previous_deployment: uuid.UUID | None, timeout: int) -> None:
     """新版沒上線：退回原本的版本；第一次部署就整組收掉，不留一半的東西。失敗只記 log。"""
     try:
         if previous is None or previous_deployment is None:
             driver.teardown(app_name)
             return
-        target = _target(app_name, previous_deployment, previous, _pull_secret(driver, previous.image_ref))
+        target = _target(app_name, app_type, previous_deployment, previous,
+                         _pull_secret(driver, previous.image_ref))
         driver.apply(target, timeout_seconds=timeout)
         driver.wait_rollout(target, timeout_seconds=timeout, fail_fast=False)
     except Exception:
@@ -355,6 +360,30 @@ def inspect(app_name: str, kind: str, params: dict) -> dict:
         log.warning("inspect %s of app %s failed: %s", kind, app_name, exc.status)
         return {"error": {"reason": "K3S_ERROR", "message": f"k3s returned {exc.status}"}}
     return {"error": {"reason": "INVALID", "message": f"unknown kind {kind!r}"}}
+
+
+@celery_app.task(name="zentra.app.mcp_gates")
+def mcp_gates() -> None:
+    """每 5 秒：部署之外冒出來的 MCP Pod（被重排、刪掉重建）補做 MCP 檢查，過了才接流量。
+    沒有待檢查的 Pod 就不碰 DB；k3s 沒設定就什麼都不做。"""
+    from kubernetes.client.rest import ApiException
+
+    try:
+        driver = _k3s()
+    except NotConfigured:
+        return
+    try:
+        pods = driver.pending_mcp_pods()
+        if not pods:
+            return
+        with db.connection() as conn:
+            recs = conn.execute(
+                "SELECT d.id FROM application_deployments d JOIN applications a ON a.id = d.application_id "
+                "WHERE a.type = 'mcp' AND d.status = %(s)s AND d.revision_id = a.live_revision_id",
+                {"s": DeploymentStatus.SUCCEEDED.value}).fetchall()
+        driver.reconcile_mcp_gates(pods, {str(rec["id"]) for rec in recs})
+    except ApiException as exc:
+        log.warning("mcp gate reconcile failed: %s %s", exc.status, exc.reason)
 
 
 @celery_app.task(name="zentra.app.sweep")

@@ -801,6 +801,8 @@ class ApplicationSpec(StrictRequest):
     port: int = Field(default=8080, ge=1024, le=65535)
     #: 回 2xx 就算準備好的路徑。省略 = 只看 port 有沒有在聽。
     health_path: str | None = Field(default=None, max_length=256, pattern=r"^/[\x21-\x7e]*$")
+    #: `type = mcp` 時 MCP（Streamable HTTP）的路徑；省略 = `/mcp`。其他類型不用。
+    mcp_path: str | None = Field(default=None, max_length=256, pattern=r"^/[\x21-\x7e]*$")
     replicas: int = Field(default=1, ge=1, le=10)
     resources: ApplicationResources = Field(default_factory=ApplicationResources)
     #: 明文環境變數，會進容器，也會出現在 API 回應裡。機密放 `secrets`。
@@ -911,6 +913,8 @@ class DeploymentResponse(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    #: `type = mcp` 通過 MCP 檢查時的摘要（協定版本、服務名稱、工具）；其他情況 null。
+    mcp_check: dict[str, Any] | None = None
 
 
 class ApplicationResponse(BaseModel):
@@ -1008,6 +1012,8 @@ class ApplicationPodStatus(BaseModel):
     #: 上一次結束：{code, reason}，例 reason = OOMKilled。
     last_exit: dict[str, Any] | None
     started_at: datetime | None
+    #: `type = mcp`：MCP 檢查過了沒（沒過的 Pod 不接流量）。其他類型 null。
+    mcp_ready: bool | None = None
 
 
 class ApplicationEvent(BaseModel):

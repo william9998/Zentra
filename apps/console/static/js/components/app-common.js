@@ -18,6 +18,7 @@ export const STAGE_LABEL = Object.freeze({
   IMAGE: 'image 和節點架構不符',
   APPLY: 'k3s 拒絕了設定',
   ROLLOUT: '新版本沒能啟動或沒通過健康檢查',
+  MCP: '新版本不會講 MCP（initialize / tools/list 沒過）',
 });
 
 export function statusNode(status) {
@@ -48,6 +49,12 @@ export function failureNode(error) {
   if (error.stage) head.appendChild(el('span', 'error-hint', STAGE_LABEL[error.stage] || error.stage));
   box.appendChild(head);
   box.appendChild(el('p', 'error-message', error.message));
+  if (error.mcp) {
+    const parts = ['卡在 ' + error.mcp.step];
+    if (error.mcp.httpStatus) parts.push('HTTP ' + error.mcp.httpStatus);
+    box.appendChild(el('p', 'error-hint mono', parts.join(' · ')));
+    if (error.mcp.body) box.appendChild(el('pre', 'code app-log', String(error.mcp.body)));
+  }
   for (const pod of error.pods || []) {
     const parts = [pod.pod, pod.phase];
     if (pod.waiting) parts.push(pod.waiting);
@@ -57,6 +64,20 @@ export function failureNode(error) {
     if (pod.logTail) box.appendChild(el('pre', 'code app-log', pod.logTail));
   }
   return box;
+}
+
+/** MCP 檢查通過的摘要：協定、服務名稱、工具。 */
+export function mcpCheckText(check) {
+  if (check.authRequired) return 'MCP 檢查：' + check.path + ' 要登入（回 401），只確認有在服務、沒列工具';
+  const parts = ['MCP 檢查通過'];
+  if (check.serverName) parts.push(check.serverName + (check.serverVersion ? ' ' + check.serverVersion : ''));
+  if (check.protocolVersion) parts.push('協定 ' + check.protocolVersion);
+  if (check.toolCount === null) parts.push('沒有宣告工具');
+  else {
+    const names = check.tools ? check.tools.join(', ') : '';
+    parts.push(check.toolCount + ' 個工具' + (names ? '：' + names : '') + (check.moreTools ? '（還有下一頁）' : ''));
+  }
+  return parts.join(' · ');
 }
 
 export function onLeave(destroy) {

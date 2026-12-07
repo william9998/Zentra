@@ -3,7 +3,7 @@
 Agent（`specs/agent.md`）是「平台收請求、容器來拿工作」。Application 相反：**容器自己聽一個 port**，平台把它部署到 k3s、給一個對外網址。
 不需要 Zentra SDK，任何語言、任何框架都可以。只跑在 k3s（`deploy/k3s/README.md`），Docker 模式沒有 Application。
 
-範例：`examples/hello-api/`（FastAPI）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow + 任何 CI 都能用的 `zentra-deploy.sh`）。
+範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow + 任何 CI 都能用的 `zentra-deploy.sh`）。
 Console：`/console/applications`（清單、建立、私有 registry）· `/console/applications/{name}`（部署、紀錄與失敗原因、版本與回滾、執行狀況、log、機密、設定、刪除）。
 
 程式：REST `apps/api/routers/applications.py` · 邏輯 `apps/api/services/applications.py` · 加密 `apps/api/services/apps_vault.py` · 部署任務 `apps/worker/tasks/applications.py` · k3s 資源 `apps/sandbox/drivers/k3s_apps.py`。
@@ -31,7 +31,7 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 | Deployment | 一次「把某個 revision 帶上線」的請求 | 狀態會走，結束後不變 |
 
 名稱：小寫英數與 `-`，首字英文、尾字不能是 `-`，最長 30。名稱決定 k3s 資源名（`app-<name>`）與網址（`<name>.<APPS_DOMAIN>`），建立後不能改。
-類型 `api` / `mcp` / `agent` 現在只是標示；CronJob / ETL / Worker 是下一階段。
+類型 `mcp` 每次部署多一道 MCP 檢查（見〈MCP 檢查〉）；`api` / `agent` 只是標示。CronJob / ETL / Worker 是下一階段。
 
 ## spec
 
@@ -48,6 +48,7 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 |---|---|---|
 | `port` | 8080 | 1024–65535 |
 | `health_path` | null | `/` 開頭 |
+| `mcp_path` | null（= `/mcp`） | `/` 開頭；只有 `type = mcp` 用，見〈MCP 檢查〉。沒設不會存進 spec |
 | `replicas` | 1 | 1 到 `APPS_MAX_REPLICAS`（3） |
 | `resources.cpu` | `500m` | 上限，10m–2；超過被放慢 |
 | `resources.memory` | `512Mi` | 上限也是保留量，32Mi–2Gi；超過容器被殺掉重啟 |
@@ -118,6 +119,29 @@ api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（�
 - `GET /v1/applications/{app}/logs?tail=200&since_seconds=&previous=false&pod=`：每個 Pod 最後 `tail`（≤ 2000）行，每行帶時間戳；
   每個 Pod 最多 256 KiB（超過 `truncated: true`），最多 10 個 Pod。`previous=true` 看上一次（已經掛掉的）容器，查當機原因用；讀不到時該 Pod 的 `error` 有原因。`pod` 不屬於這個 Application → `404`。
 
+## MCP 檢查（`type = mcp`）
+
+健康檢查只知道「程式活著」，不知道它是不是真的 MCP 服務。`type = mcp` 的新版本在健康檢查之後，平台再用 MCP 協定實際打一次，**通過了才接流量**：
+
+1. `initialize`：要回 JSON-RPC 結果，帶 `protocolVersion`、`serverInfo.name`、`capabilities`。
+2. `notifications/initialized`：要回 2xx。
+3. `tools/list`：有宣告 `capabilities.tools` 才打；每個工具要有 `name` 和 `inputSchema`。
+
+- 打 `spec.mcp_path`（預設 `/mcp`），**Streamable HTTP**（回 JSON 或 SSE 都可以，有沒有 `Mcp-Session-Id` 都可以）。舊的 HTTP+SSE 傳輸不支援。
+- 回 `401` 且帶 `WWW-Authenticate`（要登入的 MCP 服務，MCP 授權規格就是這樣回）→ 算通過，`auth_required: true`，不列工具。
+- 怎麼做到「先不接流量」：Pod 多一道就緒條件（k3s readiness gate `zentra.io/mcp-ready`）。worker 經過 k3s API server 的 Pod proxy 打這個 Pod（使用者程式不用開任何額外的門），通過才把條件設成 True。所以新版不是 MCP 時，流量一直在舊版，舊版也不會被收掉。
+- 健康檢查過了之後 30 秒內還沒通過 → `FAILED`，stage `MCP`，`details.mcp` 有卡在哪一步、HTTP 狀態、對方回的前 500 字。
+- 通過 → 部署紀錄的 `mcp_check`：`{path, auth_required, protocol_version, server: {name, version}, tool_count, tools（最多 100 個名稱）, more_tools, checked_at}`。
+- 之後才冒出來的 Pod（被重排、刪掉重建）也要通過才接流量：worker 每 5 秒補檢查（線上版本的 Pod 馬上檢查）。`/status` 的 `pods[].mcp_ready` 看得到（`false` = 活著但還沒通過、不接流量；非 MCP 類型是 `null`）。
+- 檢查只在上線前做一次，不是持續監控；之後 MCP 壞掉不會自己下線。
+
+實測（2026-12-07，`examples/hello-mcp`，MCP Python SDK 2.3）：
+- 通過：預設 SSE + session 和 JSON + 無 session 兩種回法都通過，記下 2 個工具。
+- 把 hello-api（不是 MCP）當新版部署：失敗在 `initialize`（HTTP 404），期間每 0.5 秒打一次線上網址，150/150 成功，線上留在 v1。
+- `mcp_path` 填錯：失敗，訊息提示檢查 `mcp_path`。
+- 刪掉線上 Pod：新 Pod 約 12 秒後通過並接回流量（含啟動時間）。
+- 同 image、同設定重新部署一個早就存在的 `api` 類型 app：版本號不變（加了 `mcp_path` 欄位，舊 spec 的雜湊不受影響）。
+
 ## 網路（和 Agent 是兩套規則）
 
 | | Agent 容器（`zentra-agents`） | Application（`zentra-apps`） |
@@ -145,8 +169,8 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 ```
 
 - **新的先起來、通過健康檢查才收舊的**，新版壞掉時舊版一直在服務。實測（2026-12-06）：換版期間每 0.2 秒打一次，0 失敗；新版一啟動就掛時舊版 48/48 成功。
-- 判失敗：拉不到 image、容器設定錯、啟動時重啟 3 次、netguard 確認不了隔離、`APPS_ROLLOUT_TIMEOUT_SECONDS`（300）內沒就緒。
-  `error.code = DEPLOYMENT_FAILED`，`details.stage` ∈ `CONFIG`（k3s 沒設定、registry 憑證或機密解不開、機密被刪了）/ `IMAGE`（平台不符）/ `APPLY`（k3s 拒絕資源）/ `ROLLOUT`，`details.pods` 附每個 Pod 的狀態、上次結束原因（例 `OOMKilled`）與最後 20 行 log。
+- 判失敗：拉不到 image、容器設定錯、啟動時重啟 3 次、netguard 確認不了隔離、MCP 檢查沒過（`type = mcp`）、`APPS_ROLLOUT_TIMEOUT_SECONDS`（300）內沒就緒。
+  `error.code = DEPLOYMENT_FAILED`，`details.stage` ∈ `CONFIG`（k3s 沒設定、registry 憑證或機密解不開、機密被刪了）/ `IMAGE`（平台不符）/ `APPLY`（k3s 拒絕資源）/ `ROLLOUT` / `MCP`（見〈MCP 檢查〉），`details.pods` 附每個 Pod 的狀態、上次結束原因（例 `OOMKilled`）與最後 20 行 log。
 - 同一個 Application 同時只有一筆 `IN_PROGRESS`。排隊時又有更新的進來，舊的變 `SUPERSEDED`（CI 連推三次只部署第一筆和最後一筆）。
 - 部署帶的 `spec` 只用在那一次，**成功上線後**才成為 Application 的 spec；失敗的設定不留下來。
 - `SUCCEEDED` 之後最多約 5 秒，偶爾還會打到舊版（舊版收尾等入口更新的那 5 秒）。
@@ -178,7 +202,7 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 ```json
 { "deployment_id": "…", "application_id": "…", "application_name": "hello-api", "revision": 2,
   "image_ref": "ghcr.io/me/app@sha256:…", "requested_image": "ghcr.io/me/app:v1", "previous_revision": 1, "status": "SUCCEEDED", "error": null,
-  "actor": "admin-token", "created_at": "…", "started_at": "…", "finished_at": "…" }
+  "actor": "admin-token", "mcp_check": null, "created_at": "…", "started_at": "…", "finished_at": "…" }
 ```
 
 `actor`：`admin-token`（帶 Bearer）· `console`（cookie）· `anonymous`（沒設管理者 token 的平台）。
@@ -202,7 +226,3 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 `examples/github-actions/zentra-deploy.sh <name> <image> [idempotency-key]`：送出部署、每 5 秒查一次，`SUCCEEDED` / `SUPERSEDED` exit 0，`FAILED` exit 1 並印出 stage、訊息與每個 Pod 的最後幾行 log；平台拒絕（image 找不到、token 錯）也 exit 1 並印出平台的錯誤。
 範例 workflow 建 `linux/amd64` + `linux/arm64`、推 GHCR、用 **digest** 部署、commit SHA 當 `Idempotency-Key`。
 實測（2026-12-07，對本機平台）：成功、同 key 重跑拿回同一筆、image 不存在、token 錯、新版當掉五種情況的輸出與 exit code 都對。GitHub 上實際跑過的還沒有（runner 連不到本機平台）。
-
-## 還沒有（roadmap P0 剩下的）
-
-MCP 協定驗證（`type = mcp` 時打 `initialize` / `tools/list`）。

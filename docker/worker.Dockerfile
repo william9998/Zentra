@@ -13,3 +13,4 @@ COPY apps/worker ./apps/worker
 COPY apps/sandbox/__init__.py ./apps/sandbox/__init__.py
 COPY apps/sandbox/drivers ./apps/sandbox/drivers
 COPY apps/sandbox/manager.py ./apps/sandbox/manager.py
+COPY apps/sandbox/mcp_probe.py ./apps/sandbox/mcp_probe.py

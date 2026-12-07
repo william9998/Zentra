@@ -65,7 +65,9 @@ export function mount(root, props = {}) {
       const row = el('div', 'data-row data-row--pods');
       row.appendChild(el('code', 'mono text-break', pod.pod));
       row.appendChild(el('span', 'mono', pod.revision ? 'v' + pod.revision : '—'));
-      row.appendChild(el('span', null, pod.ready ? '就緒' : (pod.waiting || pod.phase || '—')));
+      const state = pod.ready && pod.mcpReady === false ? '等 MCP 檢查（不接流量）'
+        : pod.ready ? '就緒' : (pod.waiting || pod.phase || '—');
+      row.appendChild(el('span', null, state));
       row.appendChild(el('span', 'mono', String(pod.restarts)));
       row.appendChild(el('span', 'text-secondary',
         pod.lastExit ? (pod.lastExit.reason || '') + ' (' + pod.lastExit.code + ')' : '—'));

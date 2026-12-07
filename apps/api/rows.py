@@ -342,7 +342,7 @@ class ApplicationDeployment(RowMixin):
     COLUMNS: ClassVar[tuple[str, ...]] = (
         "id", "application_id", "revision_id", "previous_revision_id", "status",
         "error", "idempotency_key", "request_hash", "actor", "requested_image",
-        "created_at", "started_at", "finished_at",
+        "created_at", "started_at", "finished_at", "mcp_check",
     )
     id: uuid.UUID
     application_id: uuid.UUID
@@ -357,6 +357,7 @@ class ApplicationDeployment(RowMixin):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    mcp_check: Any
 
 
 @dataclass(frozen=True, slots=True)
