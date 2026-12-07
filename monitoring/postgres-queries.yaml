@@ -28,3 +28,30 @@ zentra_containers:
     - given_up:
         usage: GAUGE
         description: 這個 Agent 有幾個版本的常駐容器被存活檢查放棄，需要人處理
+
+# 排程工作最近 15 分鐘失敗幾次 → 指標 zentra_app_runs_failed_recent{application="…", project="…"}
+# 每個排程工作都有一列（沒失敗就是 0）。k3s 的 Job 平台記完結果就刪，所以從 DB 看。
+# 監控帳號要另外給這些欄位的唯讀權限（monitoring/README.md）：
+#   GRANT SELECT (id, name, type, project_id) ON applications TO zentra_monitor;
+#   GRANT SELECT (id, name) ON projects TO zentra_monitor;
+#   GRANT SELECT (application_id, status, finished_at) ON application_runs TO zentra_monitor;
+zentra_app_runs:
+  query: |
+    SELECT a.name AS application, p.name AS project,
+           count(r.application_id) FILTER (
+             WHERE r.status = 'FAILED' AND r.finished_at > now() - interval '15 minutes') AS failed_recent
+    FROM applications a
+    JOIN projects p ON p.id = a.project_id
+    LEFT JOIN application_runs r ON r.application_id = a.id
+    WHERE a.type = 'cronjob'
+    GROUP BY a.name, p.name
+  metrics:
+    - application:
+        usage: LABEL
+        description: 排程工作（Application）名稱
+    - project:
+        usage: LABEL
+        description: 專案名稱
+    - failed_recent:
+        usage: GAUGE
+        description: 最近 15 分鐘失敗的執行次數

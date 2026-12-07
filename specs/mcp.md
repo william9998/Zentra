@@ -80,6 +80,7 @@ MCP key 開了 `manage_applications` 才有（建立時帶，或 `PUT /v1/mcp-ke
 |---|---|
 | `app_list` · `app_get` | 清單（摘要）/ 一個 Application 的完整樣子（含 spec、線上版本、待處理的刪除申請） |
 | `app_status` · `app_logs` | k3s 實況、每個 Pod 最後幾行 log（`previous` 看當掉的那次） |
+| `app_metrics` | 每個 Pod 現在的 CPU / 記憶體（占上限幾 %），加上最近 1 小時經過入口的請求數、5xx 比例、P95（同 `GET …/metrics`，沒接監控時 `traffic` 是 null） |
 | `app_deployments` · `app_deployment` · `app_revisions` | 部署紀錄 / 單筆（部署後輪詢這個）/ 版本 |
 | `app_create` · `app_update` | 建立（不部署，可帶 `project`）/ 改說明或**下一次部署**的 spec（整份取代） |
 | `app_deploy` · `app_rollback` | 部署 image / 回滾。立刻回 `PENDING` 的部署，用 `app_deployment` 輪詢 |

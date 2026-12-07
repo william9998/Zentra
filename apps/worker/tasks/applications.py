@@ -412,7 +412,7 @@ def teardown(self, application_id: str) -> None:
 
 @celery_app.task(name="zentra.app.inspect")
 def inspect(app_name: str, kind: str, params: dict) -> dict:
-    """api 要看 k3s 上的實況（api 沒有 kubeconfig）：`kind` ∈ status / logs。
+    """api 要看 k3s 上的實況（api 沒有 kubeconfig）：`kind` ∈ status / logs / usage。
     api 同步等結果（Celery result backend），所以這裡不拋例外，錯誤放在 `error` 裡回去。"""
     from kubernetes.client.rest import ApiException
 
@@ -429,6 +429,8 @@ def inspect(app_name: str, kind: str, params: dict) -> dict:
             if pods is None:
                 return {"error": {"reason": "POD_NOT_FOUND", "message": "that pod does not belong to this application"}}
             return {"pods": pods}
+        if kind == "usage":
+            return {"usage": driver.usage(app_name)}
     except ApiException as exc:
         log.warning("inspect %s of app %s failed: %s", kind, app_name, exc.status)
         return {"error": {"reason": "K3S_ERROR", "message": f"k3s returned {exc.status}"}}

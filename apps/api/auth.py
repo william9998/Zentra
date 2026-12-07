@@ -90,6 +90,7 @@ _ROUTES: tuple[tuple[str, re.Pattern[str], AccessTokenRole, str], ...] = tuple(
         ("DELETE", _APP + r"/secrets/[^/]+", ADMIN, "application.secret.delete"),
         ("GET", _APP + r"/status", READ, "application.status"),
         ("GET", _APP + r"/logs", READ, "application.logs"),
+        ("GET", _APP + r"/metrics", READ, "application.metrics"),
         ("GET", r"/v1/deployments/(?P<deployment>[^/]+)", READ, "deployment.get"),
         ("POST", r"/v1/application-delete-requests/[^/]+/approve", ADMIN, "application.delete_request.approve"),
         ("POST", r"/v1/application-delete-requests/[^/]+/reject", ADMIN, "application.delete_request.reject"),

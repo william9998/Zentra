@@ -1275,7 +1275,39 @@ a.agent-card-hit:focus-visible::after,
 }
 .text-break { overflow-wrap: anywhere; }
 
+/* Application 頁：用量與流量（app-metrics-card.js）。 */
+.data-row--usage { grid-template-columns: minmax(0, 2fr) minmax(0, 0.5fr) minmax(0, 1.5fr) minmax(0, 1.5fr); }
+.usage-cell { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.usage-meter { height: 4px; border-radius: var(--radius-full); background: var(--surface-active); overflow: hidden; }
+.usage-meter-fill { height: 100%; border-radius: var(--radius-full); background: var(--accent); }
+.usage-meter-fill--high { background: var(--danger); }
+.stat-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); margin-bottom: var(--space-4); }
+.stat-tile {
+  display: flex; flex-direction: column; gap: var(--space-1);
+  padding: var(--space-3); border: 1px solid var(--border-default); border-radius: var(--radius-md);
+}
+.stat-label { font-size: var(--text-xs); color: var(--text-secondary); }
+.stat-value { font-size: 20px; color: var(--text-primary); }
+.spark-grid-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-4); }
+.spark { margin: 0; min-width: 0; }
+.spark-title {
+  display: flex; justify-content: space-between; gap: var(--space-2);
+  font-size: var(--text-xs); color: var(--text-secondary); margin-bottom: var(--space-1);
+}
+.spark-title .mono { color: var(--text-primary); }
+.spark-note { margin-top: var(--space-3); }
+.spark-svg { display: block; width: 100%; height: auto; overflow: visible; }
+.spark-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.spark-base { stroke: var(--border-strong); stroke-width: 1; }
+.spark-grid { stroke: var(--border-default); stroke-width: 1; stroke-dasharray: 2 3; }
+.spark-axis { font-size: 10px; fill: var(--text-secondary); }
+.spark-cross { stroke: var(--border-focus); stroke-width: 1; }
+.spark-dot { fill: var(--accent); stroke: var(--bg-base); stroke-width: 2; }
+.spark-hit { fill: transparent; cursor: crosshair; }
+
 @media (max-width: 768px) {
+  .stat-tiles, .spark-grid-row { grid-template-columns: minmax(0, 1fr); }
+  .data-row--usage,
   .data-row--apps, .data-row--deploys, .data-row--revisions, .data-row--pods,
   .data-row--registries, .data-row--app-secrets, .data-row--runs { grid-template-columns: minmax(0, 1fr); }
 }

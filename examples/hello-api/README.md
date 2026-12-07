@@ -21,5 +21,7 @@ curl -s http://hello-api.apps.localhost:18080/
 ```
 
 `spec.env.CRASH_ON_START = "1"` 會讓程式一啟動就結束，用來看「新版本壞掉時線上留在舊版」。
+`spec.env.TEST_ENDPOINTS = "1"` 多開兩個測監控用的網址：`/status/503` 回那個狀態碼（看 5xx 比例與告警），
+`/eat/300` 再多吃 300 MiB 記憶體不放（超過 `spec.resources.memory` 會被殺掉 → OOMKilled）。
 
 repository 用兩層路徑（`apps/hello-api`）是刻意的：內部 registry 的單層 repository 會被當成 Agent 自動註冊（`specs/agent.md`）。

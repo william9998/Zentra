@@ -6,6 +6,7 @@
 #   prometheus  每 15 秒去 AP / DB 主機抓數字、存起來、算告警規則
 #   grafana     畫儀表板（資料來源是 prometheus）
 #   blackbox    從外面打 AP 的 /healthz，確認平台「對外真的活著」
+#   loki        存 k3s 上 Application 的 log（k3s 裡的 Alloy 推過來），留 7 天
 #
 # 啟動：cp .env.example .env（填密碼）→ 改 prometheus/prometheus.yml 裡的 IP → docker compose up -d
 
@@ -23,6 +24,8 @@ services:
       - --web.enable-lifecycle
     volumes:
       - ./prometheus:/etc/prometheus:ro
+      # 讀 k3s 數字的唯讀憑證（token、ca.crt），由 deploy/k3s/up.sh 產生；沒有 k3s 就是空的，那三個目標顯示失聯
+      - ./k3s:/etc/k3s:ro
       - promdata:/prometheus
     # Prometheus 沒有登入機制。預設只綁本機，要看它的網頁請用 SSH tunnel；
     # 日常看圖走 Grafana。
@@ -38,6 +41,17 @@ services:
       - ./blackbox:/etc/blackbox:ro
     extra_hosts: ["host.docker.internal:host-gateway"]
     # 不發布 port：只有 prometheus 會叫它
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.5.5
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./loki:/etc/loki:ro
+      - lokidata:/loki
+    # Loki 沒有登入：誰連得到就能讀寫 log。預設只綁本機（開發用 Lima 時 VM 看到的 host.lima.internal 就是主機的本機）。
+    # 正式環境 k3s 節點要推進來：綁監控主機的內網 IP，並用防火牆只准 k3s 節點連（monitoring/README.md）。
+    ports: ["${LOKI_BIND:-127.0.0.1}:3100:3100"]
     restart: unless-stopped
 
   grafana:
@@ -57,9 +71,10 @@ services:
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafanadata:/var/lib/grafana
     ports: ["${GRAFANA_BIND:-0.0.0.0}:3000:3000"]
-    depends_on: [prometheus]
+    depends_on: [prometheus, loki]
     restart: unless-stopped
 
 volumes:
   promdata:
   grafanadata:
+  lokidata:

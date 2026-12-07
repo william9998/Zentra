@@ -15,6 +15,7 @@ from apps.api.enums import ErrorCode
 from apps.api.errors import ZentraError, not_found
 from apps.api.schemas import (
     ApplicationLogsResponse,
+    ApplicationMetricsResponse,
     ApplicationResponse,
     ApplicationRevisionResponse,
     ApplicationRunResponse,
@@ -25,7 +26,9 @@ from apps.api.schemas import (
     DeploymentResponse,
     UpdateApplicationRequest,
 )
+from apps.api.services import app_metrics
 from apps.api.services import applications as service
+from apps.api.services import projects
 from apps.api.services import oci, registries
 from apps.api.tasks import (
     dispatch_app_deploy,
@@ -213,3 +216,16 @@ async def logs(app_ref: str, *, tail: int, since_seconds: int | None, previous: 
     params = {"tail": tail, "since_seconds": since_seconds, "previous": previous, "pod": pod}
     app, result = await _inspect(app_ref, "logs", params)
     return ApplicationLogsResponse(application_name=app.name, pods=result["pods"], observed_at=datetime.now(UTC))
+
+
+async def metrics(app_ref: str) -> ApplicationMetricsResponse:
+    """現在的 CPU / 記憶體（worker 問 k3s）與最近 1 小時的流量（問 Prometheus），兩邊同時問、各自可以缺。"""
+    async with db.connection() as conn:
+        app = await service.load(conn, app_ref)
+        project = await projects.load_by_id(conn, app.project_id)
+    (pods, usage_unavailable), (traffic, traffic_unavailable) = await asyncio.gather(
+        app_metrics.usage(app.name, timeout=INSPECT_TIMEOUT_SECONDS),
+        app_metrics.traffic(app, projects.namespace_of(project)))
+    return ApplicationMetricsResponse(
+        application_name=app.name, pods=pods, usage_unavailable=usage_unavailable,
+        traffic=traffic, traffic_unavailable=traffic_unavailable, observed_at=datetime.now(UTC))

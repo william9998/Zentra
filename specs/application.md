@@ -161,6 +161,26 @@ api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（�
 - `GET /v1/applications/{app}/logs?tail=200&since_seconds=&previous=false&pod=`：每個 Pod 最後 `tail`（≤ 2000）行，每行帶時間戳；
   每個 Pod 最多 256 KiB（超過 `truncated: true`），最多 10 個 Pod。`previous=true` 看上一次（已經掛掉的）容器，查當機原因用；讀不到時該 Pod 的 `error` 有原因。`pod` 不屬於這個 Application → `404`。
 
+## 用量與流量
+
+`GET /v1/applications/{app}/metrics`（read 權限，限定專案的 token / MCP key 只看得到自己的專案）。兩塊同時問、各自可以缺，
+缺的那塊是 `null` 並說明原因，另一塊照常回：
+
+- **用量**（一定有）：worker 問 k3s 內建的 metrics-server，每個 Pod 的 app 容器**現在**用了多少、占上限幾 %（約每 15 秒更新）。
+  `pods: [{pod, revision, phase, cpu_millicores, memory_mib, cpu_limit_millicores, memory_limit_mib, cpu_percent, memory_percent}]`；
+  剛起來的 Pod 數字是 `null`。拿不到時 `usage_unavailable` ∈ `METRICS_UNAVAILABLE`（叢集沒有 metrics-server）·
+  `WORKER_TIMEOUT` · `K3S_ERROR` · `NOT_CONFIGURED`。worker 權限：ClusterRole `zentra-app-manager` 的 `metrics.k8s.io/pods` get / list。
+- **流量**（要接監控）：最近 1 小時**經過入口**的請求，問監控主機的 Prometheus（`PROMETHEUS_URL`），數字是 Traefik 的
+  （service 標籤 `<namespace>-app-<名稱>-80@kubernetes`）。
+  `traffic: {window_seconds: 3600, step_seconds: 120, requests, errors_5xx, error_ratio, p95_ms, points: [{at, requests_per_minute, error_ratio, p95_ms}]}`；
+  每點是前 5 分鐘的平均，沒有請求時 `error_ratio` / `p95_ms` 是 `null`。`traffic` 是 `null` 時 `traffic_unavailable` ∈
+  `NOT_CONFIGURED`（沒設 `PROMETHEUS_URL`）· `UNREACHABLE`（連不上或回錯，5 秒逾時）· `NO_INGRESS`（背景工作、排程工作、`expose = none`）。
+- 平台不依賴監控：監控停了，部署、狀態、log 照常，只是流量那塊顯示不出來。
+
+監控主機那邊（`monitoring/README.md`〈k3s 上的 Application〉）另外看得到：每個 app 的 CPU / 記憶體歷史、重啟與 OOM、
+專案上限用了多少、排程工作失敗、Application 的 log（Loki 留 7 天，Pod 收掉之後還查得到），以及告警
+（OOM、15 分鐘重啟 3 次、5xx 超過 5%、排程工作失敗、專案用量超過 90%）。告警目前只亮在 Prometheus / Grafana，不通知人。
+
 ## MCP 檢查（`type = mcp`）
 
 健康檢查只知道「程式活著」，不知道它是不是真的 MCP 服務。`type = mcp` 的新版本在健康檢查之後，平台再用 MCP 協定實際打一次，**通過了才接流量**：
@@ -321,6 +341,7 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 | `POST` | `/v1/applications/{app}/rollback` | `202` | `{revision?}`，見〈回滾〉 |
 | `GET` | `/v1/applications/{app}/status` | `200` | k3s 上的實況，見〈狀態與 log〉 |
 | `GET` | `/v1/applications/{app}/logs` | `200` | 見〈狀態與 log〉 |
+| `GET` | `/v1/applications/{app}/metrics` | `200` | 現在的 CPU / 記憶體與最近 1 小時的流量，見〈用量與流量〉 |
 | `GET`·`PUT`·`DELETE` | `/v1/applications/{app}/secrets[/{name}]` | | 見〈機密〉 |
 | `GET` | `/v1/applications/{app}/runs` | `200` | 排程工作的執行紀錄，分頁，新的在前；不含 log |
 | `GET` | `/v1/applications/{app}/runs/{run_id}` | `200` | 單筆，含 `log_tail` |
@@ -358,6 +379,7 @@ Application 的回應有 `project`（專案名稱），另有 `delete_request`�
 | `APPS_MAX_REPLICAS` | 3 | |
 | `APPS_ROLLOUT_TIMEOUT_SECONDS` | 300 | 含拉 image |
 | `APPS_EGRESS_DENY_CIDRS` | 見上 | 逗號分隔 |
+| `PROMETHEUS_URL` | 空 | 監控主機的 Prometheus，例 `http://host.docker.internal:9090`。空 = 〈用量與流量〉只有用量 |
 
 ## CLI 與 CI
 

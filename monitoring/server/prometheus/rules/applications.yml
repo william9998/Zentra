@@ -1,0 +1,62 @@
+# k3s 上 Application 的告警（數字來源見 prometheus.yml 的 k3s-* 與 postgres 的 zentra_app_runs）。
+# 每條都帶 app 名稱；namespace = zentra-apps 是 default 專案，zentra-apps-<名稱> 是那個專案。
+# 查原因：Console 的 Application 頁（狀態、log），或 `zentra apps status <名稱>` / `zentra apps logs <名稱> --previous`。
+
+groups:
+  - name: Application
+    rules:
+      - alert: Application 記憶體爆掉被殺
+        expr: |
+          (
+            max by (namespace, pod) (kube_pod_container_status_last_terminated_reason{container="app", reason="OOMKilled"})
+              and on (namespace, pod)
+            max by (namespace, pod) (increase(kube_pod_container_status_restarts_total{container="app"}[10m])) > 0
+          ) * on (namespace, pod) group_left (label_zentra_io_app) kube_pod_labels
+        labels: { severity: warning }
+        annotations:
+          summary: "Application {{ $labels.label_zentra_io_app }}（{{ $labels.namespace }}）記憶體用完被 k3s 殺掉"
+          description: "Pod {{ $labels.pod }}。調高 spec.resources.memory，或查程式是不是記憶體一直漲。"
+
+      - alert: Application 一直重啟
+        expr: |
+          (max by (namespace, pod) (increase(kube_pod_container_status_restarts_total{container="app"}[15m])) >= 3)
+            * on (namespace, pod) group_left (label_zentra_io_app) kube_pod_labels
+        labels: { severity: warning }
+        annotations:
+          summary: "Application {{ $labels.label_zentra_io_app }}（{{ $labels.namespace }}）15 分鐘內重啟 {{ $value | printf \"%.0f\" }} 次"
+          description: "Pod {{ $labels.pod }}。看上一次的 log：`zentra apps logs {{ $labels.label_zentra_io_app }} --previous`。"
+
+      # 只算經過入口（Traefik）的請求。量太少時比例沒意義：每分鐘至少 3 個請求才算。
+      - alert: Application 5xx 過多
+        expr: |
+          (
+            sum by (project, app) (rate(traefik_service_requests_total{app!="", code=~"5.."}[5m]))
+              / sum by (project, app) (rate(traefik_service_requests_total{app!=""}[5m]))
+          ) > 0.05
+          and sum by (project, app) (rate(traefik_service_requests_total{app!=""}[5m])) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Application {{ $labels.app }}（專案 {{ $labels.project }}）5xx 占 {{ $value | humanizePercentage }}"
+          description: "502 / 503 / 504 多半是程式沒回應或當掉（入口連不上）；500 是程式自己回的錯。看 log 與 Grafana「Applications」儀表板。"
+
+      # 平台記在 DB 的執行紀錄（postgres-exporter 的 zentra_app_runs，monitoring/postgres-queries.yaml）。
+      # k3s 的 Job 平台記完就刪，所以不從 k3s 看。最近 15 分鐘有失敗就亮，之後自己熄。
+      - alert: 排程工作失敗
+        expr: zentra_app_runs_failed_recent > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "排程工作 {{ $labels.application }}（專案 {{ $labels.project }}）最近 15 分鐘失敗 {{ $value }} 次"
+          description: "Console 的執行紀錄有原因（OOMKilled、DeadlineExceeded、Error…）與最後 64 KB log；`zentra apps runs {{ $labels.application }}`。"
+
+      # 專案上限（ResourceQuota project-quota）。用滿之後新的部署會被平台擋下。
+      - alert: 專案用量快到上限
+        expr: |
+          max by (namespace, resource) (kube_resourcequota{type="used", resource=~"limits.cpu|limits.memory"})
+            / max by (namespace, resource) (kube_resourcequota{type="hard", resource=~"limits.cpu|limits.memory"} > 0)
+          > 0.9
+        for: 10m
+        labels: { severity: info }
+        annotations:
+          summary: "{{ $labels.namespace }} 的 {{ $labels.resource }} 已用 {{ $value | humanizePercentage }}"
+          description: "再部署或換版可能被擋（換版時新舊版會短暫一起跑）。調高專案上限：Console「存取」頁，或 `zentra projects update`。"

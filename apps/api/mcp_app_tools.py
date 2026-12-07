@@ -121,6 +121,9 @@ def build_tools(key: McpKey, *, console_url: str) -> list[Tool]:
     async def app_status(app: AppRef) -> dict[str, Any]:
         return _dump(await _guard(ops.status(app)))
 
+    async def app_metrics(app: AppRef) -> dict[str, Any]:
+        return _dump(await _guard(ops.metrics(app)))
+
     async def app_logs(
         app: AppRef,
         tail: Annotated[int, Field(ge=1, le=2000, description="lines per pod")] = 100,
@@ -246,6 +249,9 @@ def build_tools(key: McpKey, *, console_url: str) -> list[Tool]:
                   "URL, schedule and any pending delete request.", _READ),
         (app_status, "What is running on k3s now: replicas, each pod's version, readiness, restarts and why it "
                      "last stopped, plus recent warnings.", _READ),
+        (app_metrics, "How much CPU and memory each pod uses now against its limit, and the last hour of "
+                      "requests through the ingress: request count, 5xx ratio and p95 latency. traffic is null "
+                      "when monitoring is not connected (traffic_unavailable says why).", _READ),
         (app_logs, "Last log lines of each pod. previous=true shows the container that crashed.", _READ),
         (app_deployments, "Recent deployments, newest first, with status and failure details.", _READ),
         (app_deployment, "One deployment. Poll this after app_deploy / app_rollback until status is SUCCEEDED "

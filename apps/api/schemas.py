@@ -1213,6 +1213,57 @@ class ApplicationLogsResponse(BaseModel):
     observed_at: datetime
 
 
+class ApplicationPodUsage(BaseModel):
+    """一個 Pod 的 app 容器現在用了多少（k3s 的 metrics-server，約每 15 秒更新一次）。"""
+
+    pod: str
+    revision: int | None
+    phase: str | None
+    #: 剛起來的 Pod 還沒有數字：null。
+    cpu_millicores: float | None
+    memory_mib: float | None
+    cpu_limit_millicores: float | None
+    memory_limit_mib: float | None
+    #: 占上限的百分比。CPU 超過上限會被放慢；記憶體到 100% 容器會被殺掉重啟。
+    cpu_percent: float | None
+    memory_percent: float | None
+
+
+class ApplicationTrafficPoint(BaseModel):
+    at: datetime
+    #: 前 5 分鐘平均。
+    requests_per_minute: float
+    #: 5xx 占全部請求的比例（0–1）；沒有請求時 null。
+    error_ratio: float | None
+    #: 95% 的請求在這個時間內回完（毫秒）；沒有請求時 null。
+    p95_ms: float | None
+
+
+class ApplicationTraffic(BaseModel):
+    """經過入口（Traefik）的請求。叢集內部互連不算（目前也還不能互連）。"""
+
+    window_seconds: int
+    step_seconds: int
+    requests: int
+    errors_5xx: int
+    error_ratio: float | None
+    p95_ms: float | None
+    points: list[ApplicationTrafficPoint]
+
+
+class ApplicationMetricsResponse(BaseModel):
+    application_name: str
+    pods: list[ApplicationPodUsage]
+    #: pods 為什麼是空的或沒有數字：METRICS_UNAVAILABLE（叢集沒有 metrics-server）、K3S_ERROR、
+    #: WORKER_TIMEOUT、NOT_CONFIGURED（沒設定 k3s）。null = 正常。
+    usage_unavailable: str | None
+    traffic: ApplicationTraffic | None
+    #: traffic 為什麼是 null：NOT_CONFIGURED（沒設 PROMETHEUS_URL）、UNREACHABLE（Prometheus 連不上或回錯）、
+    #: NO_INGRESS（背景工作、排程工作、expose = none：沒有經過入口的流量）。
+    traffic_unavailable: str | None
+    observed_at: datetime
+
+
 # ---- 限定權限的 token 與操作紀錄（specs/api.md〈認證〉〈操作紀錄〉）----
 
 
