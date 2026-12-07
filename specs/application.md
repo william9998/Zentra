@@ -50,7 +50,7 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 | `default` | 原本的 Application 都在這裡（migration 0022），namespace 沿用 `APPS_NAMESPACE`（`zentra-apps`），預設不限。不能刪 |
 | 其他專案 | 名稱規則同 Application（≤ 30）；k3s namespace `zentra-apps-<名稱>`，由 worker 建 |
 | 名稱與網址 | Application 名稱仍然**全平台唯一**，網址不變（`<name>.<APPS_DOMAIN>`），不帶專案 |
-| 刪除 | 只能刪空的專案（還有 Application → `409 VERSION_CONFLICT`，`details.applications`）；刪掉後 worker 收掉 namespace |
+| 刪除 | 只能刪空的專案（還有 Application → `409 VERSION_CONFLICT`，`details.applications`）；刪掉後 worker 收掉 namespace（k3s 要幾秒才收完；這段時間內同名專案再建回來，第一次部署會等舊的收完再建，最多 180 秒）|
 
 **上限**（`quota`，欄位給 `null` = 不限；新專案沒給 = CPU `4`、記憶體 `8Gi`、20 個 Application）：
 
@@ -60,6 +60,7 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 - **部署 / 回滾前就算好**，超過當場 `422 VALIDATION_ERROR`，`details = {reason: "PROJECT_QUOTA", resource: "cpu" | "memory" | "applications", limit, in_use, needed}`，訊息寫明差多少。同一個專案的部署請求一個一個算（鎖專案列），不會兩個各自沒超、加起來超過。
 - k3s 再擋一次（namespace 的 ResourceQuota `project-quota`）。上限剛被調低、平台還沒算到時，Pod 建不出來 → 部署 `FAILED`，stage `ROLLOUT`，`details.reason = "PROJECT_QUOTA"`，退回舊版。
 - 調低到比現在用量還低也可以：已經在跑的不受影響，之後的部署會被擋。
+- 專案上限之外，**整台機器**也有上限：每個 Pod 預留 CPU `50m`、記憶體 = `resources.memory`（`resources` 是上限，CPU 可以超賣、記憶體不行），節點預留滿了新 Pod 就排不上。排不上超過 60 秒 → 部署 `FAILED`，stage `ROLLOUT`，`details.reason = "NO_CAPACITY"`，退回舊版（不等到 300 秒逾時）。實測容量見 `test/performance/CAPACITY.md`。
 
 **k3s 上**（`apps/sandbox/drivers/k3s_apps.py` 的 `ensure_namespace`；建立 / 修改專案時與每次部署、執行前都會確保一次）：
 namespace 帶 Pod Security `restricted`；網路規則同 `zentra-apps`（全擋 + 只准入口連進來）；worker 的權限是 RoleBinding → ClusterRole `zentra-app-manager`；預設 ServiceAccount 不掛 token；ResourceQuota。
@@ -154,7 +155,7 @@ image 放在哪個 registry 都可以：Docker Hub、GHCR、ECR、Harbor、內�
 
 ## 狀態與 log
 
-api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（最多 15 秒）；worker 沒回應或 k3s 沒設定 → `503 SANDBOX_ERROR`。
+api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（最多 15 秒）。查詢走自己的佇列 `q.inspect`、worker 容器裡另一個行程（執行緒，`INSPECT_CONCURRENCY`，預設 8），部署把 worker 名額佔滿時也不用排隊；worker 沒回應或 k3s 沒設定 → `503 SANDBOX_ERROR`。
 
 - `GET /v1/applications/{app}/status`：k3s 上**現在實際**在跑什麼（`GET /v1/applications/{app}` 是 DB 裡的期望狀態）。
   `{application_name, live_revision, replicas, ready_replicas, updated_replicas, pods: [{pod, revision, deployment_id, phase, ready, restarts, waiting, last_exit, started_at}], events, observed_at}`。
@@ -176,6 +177,7 @@ api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（�
   `traffic: {window_seconds: 3600, step_seconds: 120, requests, errors_5xx, error_ratio, p95_ms, points: [{at, requests_per_minute, error_ratio, p95_ms}]}`；
   每點是前 5 分鐘的平均，沒有請求時 `error_ratio` / `p95_ms` 是 `null`。`traffic` 是 `null` 時 `traffic_unavailable` ∈
   `NOT_CONFIGURED`（沒設 `PROMETHEUS_URL`）· `UNREACHABLE`（連不上或回錯，5 秒逾時）· `NO_INGRESS`（背景工作、排程工作、`expose = none`）。
+  同一個 app 的流量 15 秒內共用一次查詢（Prometheus 本來就 15 秒抓一次），很多人同時開著頁面也只問一次；所以數字（含 `UNREACHABLE`）最多晚 15 秒。
 - 平台不依賴監控：監控停了，部署、狀態、log 照常，只是流量那塊顯示不出來。
 
 監控主機那邊（`monitoring/README.md`〈k3s 上的 Application〉）另外看得到：每個 app 的 CPU / 記憶體歷史、重啟與 OOM、
@@ -348,7 +350,7 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 ```
 
 - **新的先起來、通過健康檢查才收舊的**，新版壞掉時舊版一直在服務（背景工作看 `rollout`，見〈背景工作〉）。實測（2026-12-06）：換版期間每 0.2 秒打一次，0 失敗；新版一啟動就掛時舊版 48/48 成功。
-- 判失敗：拉不到 image、容器設定錯、啟動時重啟 3 次、netguard 確認不了隔離、MCP 檢查沒過（`type = mcp`）、`APPS_ROLLOUT_TIMEOUT_SECONDS`（300）內沒就緒。
+- 判失敗：拉不到 image、容器設定錯、節點放不下超過 60 秒（`NO_CAPACITY`）、啟動時重啟 3 次、netguard 確認不了隔離、MCP 檢查沒過（`type = mcp`）、`APPS_ROLLOUT_TIMEOUT_SECONDS`（300）內沒就緒。
   `error.code = DEPLOYMENT_FAILED`，`details.stage` ∈ `CONFIG`（k3s 沒設定、registry 憑證或機密解不開、機密被刪了、專案 namespace 建不起來）/ `IMAGE`（平台不符）/ `APPLY`（k3s 拒絕資源）/ `ROLLOUT` / `MCP`（見〈MCP 檢查〉），`details.pods` 附每個 Pod 的狀態、上次結束原因（例 `OOMKilled`）與最後 20 行 log。
 - 同一個 Application 同時只有一筆 `IN_PROGRESS`。排隊時又有更新的進來，舊的變 `SUPERSEDED`（CI 連推三次只部署第一筆和最後一筆）。
 - 部署帶的 `spec` 只用在那一次，**成功上線後**才成為 Application 的 spec；失敗的設定不留下來。

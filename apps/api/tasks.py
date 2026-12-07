@@ -14,6 +14,8 @@ RUN_TASK_NAME = "zentra.run.execute"
 RUN_QUEUE = "q.run"
 BUILD_TASK_NAME = "zentra.build.execute"
 BUILD_QUEUE = "q.build"
+#: 查 Application 實況（狀態、log、用量）專用：worker 容器裡另一個行程、自己的名額，部署再多也不用排在後面。
+INSPECT_QUEUE = "q.inspect"
 # 容器生命週期（ZEN-015）。走 q.build 而不是 q.run —— 它跟發布一樣是慢的、
 # 會拉 image 的工作，塞進 q.run 會卡住真正的 Run 派工。
 CONTAINER_TASK_NAME = "zentra.container.apply"
@@ -47,7 +49,7 @@ _producer.conf.task_routes = {
     K3S_SNAPSHOT_TASK_NAME: {"queue": BUILD_QUEUE},
     APP_DEPLOY_TASK_NAME: {"queue": BUILD_QUEUE},
     APP_TEARDOWN_TASK_NAME: {"queue": BUILD_QUEUE},
-    APP_INSPECT_TASK_NAME: {"queue": BUILD_QUEUE},
+    APP_INSPECT_TASK_NAME: {"queue": INSPECT_QUEUE},
     APP_RUN_TASK_NAME: {"queue": BUILD_QUEUE},
     APP_SCHEDULE_TASK_NAME: {"queue": BUILD_QUEUE},
     PROJECT_SYNC_TASK_NAME: {"queue": BUILD_QUEUE},

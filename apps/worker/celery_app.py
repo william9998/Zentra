@@ -32,7 +32,9 @@ celery_app.conf.update(
         "zentra.app.deploy": {"queue": "q.build"},
         "zentra.app.teardown": {"queue": "q.build"},
         "zentra.app.sweep": {"queue": "q.build"},
-        "zentra.app.inspect": {"queue": "q.build"},
+        # 查實況走自己的佇列（worker 容器裡的 inspect 行程，apps/worker/start.sh）：api 同步等、15 秒逾時，
+        # 不能排在部署後面。
+        "zentra.app.inspect": {"queue": "q.inspect"},
         "zentra.app.mcp_gates": {"queue": "q.build"},
         "zentra.app.start_run": {"queue": "q.build"},
         "zentra.app.sync_schedule": {"queue": "q.build"},

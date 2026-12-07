@@ -141,9 +141,10 @@ services:
 
   worker:
     build: { context: ., dockerfile: docker/worker.Dockerfile }
-    # -B = embedded beat，驅動閒置容器回收（ZEN-015）。schedule 檔寫到 /tmp，
-    # 因為工作目錄在 image 裡是唯讀的。單 worker 才能這樣掛，見 celery_app.py。
-    command: ["celery", "-A", "apps.worker.celery_app", "worker", "-Q", "q.run,q.build", "-l", "info", "--concurrency", "10", "-B", "--schedule", "/tmp/celerybeat-schedule"]
+    # 兩個 Celery 行程（apps/worker/start.sh）：main 吃 q.run、q.build，帶 -B（embedded beat，驅動閒置容器回收，
+    # ZEN-015；schedule 檔寫到 /tmp，因為工作目錄在 image 裡是唯讀的；單 worker 才能這樣掛，見 celery_app.py）；
+    # inspect 只吃 q.inspect（查 Application 狀態 / log / 用量），部署佔滿 main 時查詢不用排隊。
+    command: ["bash", "apps/worker/start.sh"]
     environment:
       ZENTRA_ENV: ${ZENTRA_ENV:-dev}
       DATABASE_URL: ${DATABASE_URL:-postgresql://zentra:zentra@postgres:5432/zentra}
@@ -152,6 +153,9 @@ services:
       SANDBOX_DRIVER: ${SANDBOX_DRIVER:-docker}
       SANDBOX_GATEWAY_URL: ${SANDBOX_GATEWAY_URL:-http://app:8001/internal}
       SANDBOX_MAX_CONCURRENT: ${SANDBOX_MAX_CONCURRENT:-10}
+      # main 行程同時做幾件事；inspect 行程同時回幾個查詢（執行緒）（apps/worker/start.sh）。
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-10}
+      INSPECT_CONCURRENCY: ${INSPECT_CONCURRENCY:-8}
       # 常駐容器：一個版本一個，同時最多 N 個 Run，多的在 Redis 排隊。
       # N 個 Run 共用容器的 2 GB —— 調大 N 前先想每個 Run 吃多少記憶體。
       SANDBOX_RUNS_PER_CONTAINER: ${SANDBOX_RUNS_PER_CONTAINER:-50}

@@ -60,6 +60,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import urllib3
@@ -91,6 +92,10 @@ WORKLOAD_LABEL = "zentra.io/workload"
 RUN_LABEL = "zentra.io/run-id"
 STARTING_DEADLINE_SECONDS = 300
 JOB_TTL_SECONDS = 3600
+#: Pod 排不上節點（資源預留滿了）多久就判部署失敗，不等到逾時。
+UNSCHEDULABLE_GRACE_SECONDS = 60
+#: 同名專案刪掉又馬上建回來時，最多等舊 namespace 收完多久。
+NAMESPACE_TERMINATING_WAIT_SECONDS = 180
 #: 每次執行存下來的 log：最後 64 KB（specs/application.md〈排程工作〉）。
 MAX_RUN_LOG_CHARS = 64 * 1024
 MAX_RUN_LOG_LINES = 20000
@@ -223,13 +228,30 @@ class K3sAppsDriver:
             MANAGED_LABEL: "true",
             PROJECT_LABEL: project,
         }
-        try:
-            self.core.create_namespace({"apiVersion": "v1", "kind": "Namespace",
-                                        "metadata": {"name": ns, "labels": labels}})
-        except ApiException as exc:
-            if exc.status != 409:
+        # 同名專案剛刪掉又建回來：舊 namespace 還在收（Terminating），裡面什麼都建不了（403）。等它收完再建。
+        deadline = time.monotonic() + NAMESPACE_TERMINATING_WAIT_SECONDS
+        while True:
+            try:
+                self.core.create_namespace({"apiVersion": "v1", "kind": "Namespace",
+                                            "metadata": {"name": ns, "labels": labels}})
+                break
+            except ApiException as exc:
+                if exc.status != 409:
+                    raise
+            try:
+                existing = self.core.read_namespace(ns)
+            except ApiException as exc:
+                if exc.status == 404:
+                    continue
                 raise
+            if existing.status and existing.status.phase == "Terminating":
+                if time.monotonic() > deadline:
+                    raise RolloutFailed(f"namespace {ns} is still being deleted (the project was just removed); "
+                                       "try again in a minute", stage="CONFIG")
+                time.sleep(2)
+                continue
             self.core.patch_namespace(ns, {"metadata": {"labels": labels}})
+            break
         account_ns, account = worker_account
         try:
             self.rbac.create_namespaced_role_binding(ns, {
@@ -1046,6 +1068,17 @@ class K3sAppsDriver:
 
     def _check_pods(self, target: AppTarget) -> None:
         for pod in self._pods(target):
+            # 節點放不下（CPU / 記憶體預留滿了、Pod 數到頂）：k3s 會一直等有空位，不會自己好。
+            # 等一小段（舊版收掉、別的部署結束可能騰出空位）還是放不下就判失敗，不要等到逾時。
+            for condition in pod.status.conditions or []:
+                if (condition.type == "PodScheduled" and condition.status == "False"
+                        and condition.reason == "Unschedulable" and condition.last_transition_time is not None
+                        and (datetime.now(timezone.utc) - condition.last_transition_time).total_seconds()
+                        >= UNSCHEDULABLE_GRACE_SECONDS):
+                    raise RolloutFailed(
+                        "the cluster has no room for the new version (every node's CPU or memory is already "
+                        f"reserved): {(condition.message or '')[:300]}",
+                        stage="ROLLOUT", details={"reason": "NO_CAPACITY", **self._pod_details(target)})
             for status in pod.status.init_container_statuses or []:
                 terminated = status.state.terminated if status.state else None
                 if status.name == "netguard" and terminated is not None and terminated.exit_code != 0:

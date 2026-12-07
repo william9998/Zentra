@@ -55,7 +55,7 @@ services:
     environment:
       REDIS_ADDR: redis://redis:6379
       # 只回報這些 key 的「長度」（LLEN），不讀內容 —— 佇列項目裡有使用者的輸入資料
-      REDIS_EXPORTER_CHECK_SINGLE_KEYS: db0=q.run,db0=q.build
+      REDIS_EXPORTER_CHECK_SINGLE_KEYS: db0=q.run,db0=q.build,db0=q.inspect
       REDIS_EXPORTER_CHECK_KEYS: db0=agent_work:*
     ports: ["9121:9121"]
     networks: [zentra-net]
