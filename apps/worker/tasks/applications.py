@@ -301,7 +301,8 @@ def _deploy(task, did: uuid.UUID) -> None:
         app_name = app.name
         app_type = app.type
         paused = app.schedule_paused_at is not None
-        project = _project(conn, app.project_id)
+        project_id = app.project_id
+        project = _project(conn, project_id)
 
     # ── 2. 動 k3s（交易外）──────────────────────────────────────────
     from apps.sandbox.drivers.k3s_apps import RolloutFailed
@@ -346,6 +347,8 @@ def _deploy(task, did: uuid.UUID) -> None:
     driver.prune_env_secrets(app_name, _keep(driver, app_name, app_type, {str(did)}))
     _finish(did, DeploymentStatus.SUCCEEDED, live_revision_id=revision.id, mcp_check=mcp_check)
     log.info("deployment succeeded app=%s revision=%s", app_name, revision.number)
+    # 線上版本換了：它的 spec.callers 可能跟著變，重算這個專案的互連規則。
+    project_network.apply_async(args=[str(project_id)])
 
 
 def _is_job(app_type: str) -> bool:
@@ -408,6 +411,8 @@ def teardown(self, application_id: str) -> None:
     with db.transaction() as conn:
         conn.execute("DELETE FROM applications WHERE id = %(id)s AND deleting_at IS NOT NULL", {"id": aid})
     log.info("application deleted app=%s", app.name)
+    # 它可能呼叫別人、或被別人呼叫：重算互連規則（被呼叫的那條 teardown 已經刪了）。
+    project_network.apply_async(args=[str(app.project_id)])
 
 
 @celery_app.task(name="zentra.app.inspect")
@@ -757,6 +762,36 @@ def _uuid7():
 
 
 # ── 專案（specs/application.md〈Project〉）────────────────────────────
+
+
+@celery_app.task(name="zentra.project.network", bind=True, max_retries=5, acks_late=True)
+def project_network(self, project_id: str) -> None:
+    """照每個 Application **線上版本**的 `spec.callers` 對齊這個專案的互連規則（specs/application.md〈專案內互連〉）。
+    部署成功、刪除 Application 之後各跑一次；冪等，重跑沒關係。"""
+    from kubernetes.client.rest import ApiException
+
+    from apps.api.enums import ApplicationType
+
+    pid = uuid.UUID(project_id)
+    with db.connection() as conn:
+        project = _project(conn, pid)
+        recs = conn.execute(
+            "SELECT a.name, a.type, r.spec FROM applications a "
+            "JOIN application_revisions r ON r.id = a.live_revision_id "
+            "WHERE a.project_id = %(p)s AND a.deleting_at IS NULL", {"p": pid}).fetchall()
+    callees = {}
+    for rec in recs:
+        kind = ApplicationType(rec["type"])
+        if not (kind.is_job or kind.is_worker) and (rec["spec"] or {}).get("callers"):
+            callees[rec["name"]] = list(rec["spec"]["callers"])
+    try:
+        count = _scoped(project).sync_internal(callees)
+    except NotConfigured:
+        return
+    except ApiException as exc:
+        log.warning("could not sync the internal network of project %s: %s %s", project_id, exc.status, exc.reason)
+        raise self.retry(countdown=10) from exc
+    log.info("project network synced project=%s policies=%s", project["name"] if project else "default", count)
 
 
 @celery_app.task(name="zentra.project.sync", bind=True, max_retries=5, acks_late=True)

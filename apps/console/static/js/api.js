@@ -998,6 +998,8 @@ function viewApplication(raw) {
     description: raw.description,
     spec: viewAppSpec(raw.spec),
     endpoint: raw.endpoint,
+    // 專案內網址（同專案、列在 spec.callers 的 app 用它呼叫）；背景工作、排程工作是 null。
+    internalUrl: typeof raw.internal_url === 'string' ? raw.internal_url : null,
     liveRevision: viewRevision(raw.live_revision),
     latestDeployment: raw.latest_deployment ? viewDeployment(raw.latest_deployment) : null,
     // 排程工作才有：看的是線上版本的排程。

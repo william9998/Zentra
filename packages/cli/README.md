@@ -31,7 +31,7 @@ zentra logout
 | 指令 | 做什麼 |
 |---|---|
 | `zentra apps list [--project P]` | 全部 Application：類型、專案、線上版本、最近一次部署、網址 |
-| `zentra apps get APP` | 一個 Application，含下一次部署會用的 spec、排程、AI 送來的刪除申請 |
+| `zentra apps get APP` | 一個 Application，含下一次部署會用的 spec、排程、專案內網址與誰能呼叫它、AI 送來的刪除申請 |
 | `zentra apps create NAME --type api\|mcp\|agent\|cronjob\|worker [--project P] [--description D] [--spec FILE]` | 建立（不會部署）。`--project` 省略 = `default`，建立後不能換 |
 | `zentra apps update APP [--description D] [--spec FILE]` | 改**下一次部署**用的設定，不會自己重新部署；`--spec` 是整份 spec |
 | `zentra apps delete APP [--yes]` | 刪除（k3s 資源、版本、紀錄、機密一起），要打一次名稱確認；沒有終端機（CI）要 `--yes` |

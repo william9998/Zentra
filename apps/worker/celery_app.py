@@ -38,6 +38,7 @@ celery_app.conf.update(
         "zentra.app.sync_schedule": {"queue": "q.build"},
         "zentra.app.sync_runs": {"queue": "q.build"},
         "zentra.project.sync": {"queue": "q.build"},
+        "zentra.project.network": {"queue": "q.build"},
         "zentra.project.delete": {"queue": "q.build"},
     },
     timezone="UTC",

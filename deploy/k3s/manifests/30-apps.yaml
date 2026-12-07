@@ -1,6 +1,7 @@
 # Application（specs/application.md）：使用者自己開 port 的服務。和 agent 容器分開放，網路規則也不同：
 #   agent 容器：只准連 app 的 :8001，不接受連入。
 #   Application：接受入口（Traefik）連進來；連出預設全擋，逐個 app 開（worker 建 `app-<name>-egress`）。
+#   同專案互連（spec.callers）：worker 另建 `app-<name>-callers` 與 `internal-callers`（specs/application.md〈專案內互連〉）。
 apiVersion: v1
 kind: Namespace
 metadata:

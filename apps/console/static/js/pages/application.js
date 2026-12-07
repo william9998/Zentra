@@ -27,6 +27,10 @@ const PAGE = `
         <div class="meta-item"><span class="meta-label" data-endpoint-label>網址</span><span class="meta-value" data-endpoint></span></div>
         <div class="meta-item"><span class="meta-label">線上版本</span><span class="meta-value mono" data-live></span></div>
         <div class="meta-item"><span class="meta-label">類型</span><span class="meta-value" data-type></span></div>
+        <div class="meta-item" data-internal-item hidden>
+          <span class="meta-label">專案內網址</span>
+          <span class="meta-value"><code class="mono text-break" data-internal></code><span class="text-xs text-secondary" data-callers></span></span>
+        </div>
       </div>
     </section>
     <div data-delete-request></div>
@@ -93,6 +97,15 @@ async function main() {
     }
     q('[data-live]').textContent = app.liveRevision ? 'v' + app.liveRevision.number : '還沒上線';
     q('[data-type]').textContent = app.type;
+    // 專案內互連：看線上版本的 spec.callers（改了 spec 要部署才生效）。
+    q('[data-internal-item]').hidden = !app.internalUrl;
+    if (app.internalUrl) {
+      q('[data-internal]').textContent = app.internalUrl;
+      const callers = app.liveRevision && Array.isArray(app.liveRevision.spec.callers) ? app.liveRevision.spec.callers : [];
+      q('[data-callers]').textContent = callers.includes('*') ? '　整個專案都可以呼叫'
+        : callers.length > 0 ? '　只有 ' + callers.join('、') + ' 可以呼叫'
+          : '　沒有開放給其他 app（spec.callers）';
+    }
     q('[data-overview]').hidden = false;
   };
 

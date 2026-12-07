@@ -11,7 +11,7 @@ const FRAME = `
     <div class="card-header"><h2 class="card-title">設定</h2></div>
     <p class="field-hint">
       改的是<strong>下一次部署</strong>用的設定，存檔不會自己重新部署（存完到上面再部署一次）。
-      欄位說明見 specs/application.md：服務：port、health_path、mcp_path（MCP）、replicas、expose；排程工作：job（schedule、timezone、concurrency、timeout_seconds、retries）；背景工作：replicas、rollout（start_first / stop_first）；共用：resources、env、secrets、egress。
+      欄位說明見 specs/application.md：服務：port、health_path、mcp_path（MCP）、replicas、expose、callers（同專案誰可以呼叫它）；排程工作：job（schedule、timezone、concurrency、timeout_seconds、retries）；背景工作：replicas、rollout（start_first / stop_first）；共用：resources、env、secrets、egress。
     </p>
     <form class="dialog-form" data-set-form novalidate>
       <div class="field">

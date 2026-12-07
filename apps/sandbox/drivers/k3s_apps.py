@@ -9,6 +9,7 @@
 | Service | 叢集內的固定位址（:80 → 容器的 port）。背景工作沒有 |
 | Ingress | 對外網址 `<name>.<domain>`（`expose = public` 才有）。背景工作沒有 |
 | NetworkPolicy `app-<name>-egress` | 使用者允許的連出網段（有規則才有；namespace 預設全擋） |
+| NetworkPolicy `app-<name>-callers` | 同專案裡誰可以連進來（`spec.callers` 有寫才有）；namespace 另有一條 `internal-callers` 讓那些 app 連得出去（`sync_internal`） |
 | CronJob（排程工作、有排程才有） | 照 `spec.job.schedule` 建 Job；手動 / 重跑直接建 Job `app-<name>-r-<id>` |
 | Secret `app-<name>-env-<部署 id>` | `spec.secrets` 的值（有引用才有）。每次部署一份、建了就不改（immutable） |
 
@@ -104,6 +105,14 @@ PROJECT_LABEL = "zentra.io/project"
 QUOTA_NAME = "project-quota"
 APP_MANAGER_ROLE = "zentra-app-manager"
 POD_SECURITY_VERSION = "v1.31"
+#: 專案內互連的網路規則（`sync_internal`）：每個被呼叫的 app 一條 `app-<名稱>-callers`，namespace 一條 `internal-callers`。
+CALLERS_POLICY_KIND = "callers"
+INTERNAL_POLICY = "internal-callers"
+_DNS_EGRESS = {
+    "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+    "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+}
 
 #: 這些狀態代表容器不會自己好起來。
 _FATAL_WAITING = {
@@ -704,11 +713,7 @@ class K3sAppsDriver:
         if not egress:
             return None
         # 有開任何連出就一起開 DNS（只到叢集的 CoreDNS），不然只能寫 IP。
-        egress.append({
-            "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
-                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
-            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
-        })
+        egress.append(_DNS_EGRESS)
         return {
             "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
             "metadata": {"name": f"{resource_name(target.name)}-egress", "namespace": self.namespace,
@@ -716,6 +721,69 @@ class K3sAppsDriver:
             "spec": {"podSelector": {"matchLabels": {APP_LABEL: target.name}},
                      "policyTypes": ["Egress"], "egress": egress},
         }
+
+    # ── 專案內互連（specs/application.md〈專案內互連〉）──────────────────
+
+    @staticmethod
+    def _app_peers(names: set[str]) -> dict[str, Any]:
+        """「這些 app 的 Pod」；`*` = 這個 namespace 裡平台管的全部 Pod。"""
+        if "*" in names:
+            return {"podSelector": {"matchLabels": {MANAGED_LABEL: "true"}}}
+        return {"podSelector": {"matchExpressions": [
+            {"key": APP_LABEL, "operator": "In", "values": sorted(names)}]}}
+
+    def render_internal(self, callees: dict[str, list[str]]) -> list[dict[str, Any]]:
+        """`callees`：被呼叫的 app → 它的 `spec.callers`（線上版本的）。兩種規則，缺一不可（namespace 預設兩個方向都擋）：
+
+        - 被呼叫的一方 `app-<名稱>-callers`：只准列名的 app 連進它的 port。
+        - 呼叫的一方 `internal-callers`：被列名的 app 可以連出到「被呼叫的 app 的 Pod」，加上 DNS（只到 CoreDNS），
+          才能用 `http://app-<名稱>` 呼叫。沒參與互連的 app 不在這條裡，連外照舊全擋（含 DNS）。
+        平台網段照樣擋：這裡開的只有同 namespace、平台管的 Pod。
+        """
+        policies = []
+        everyone: set[str] = set()
+        for callee, callers in sorted(callees.items()):
+            if not callers:
+                continue
+            everyone |= set(callers)
+            policies.append({
+                "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+                "metadata": {"name": f"{resource_name(callee)}-callers", "namespace": self.namespace,
+                             "labels": {MANAGED_LABEL: "true", APP_LABEL: callee, KIND_LABEL: CALLERS_POLICY_KIND}},
+                "spec": {
+                    "podSelector": {"matchLabels": {APP_LABEL: callee}},
+                    "policyTypes": ["Ingress"],
+                    "ingress": [{"from": [self._app_peers(set(callers))],
+                                 "ports": [{"protocol": "TCP", "port": "http"}]}],
+                },
+            })
+        targets = {callee for callee, callers in callees.items() if callers}
+        if everyone:
+            caller_pods = self._app_peers(everyone)["podSelector"]
+            policies.append({
+                "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+                "metadata": {"name": INTERNAL_POLICY, "namespace": self.namespace,
+                             "labels": {MANAGED_LABEL: "true", KIND_LABEL: CALLERS_POLICY_KIND}},
+                "spec": {
+                    "podSelector": caller_pods,
+                    "policyTypes": ["Egress"],
+                    "egress": [{"to": [self._app_peers(targets)]}, _DNS_EGRESS],
+                },
+            })
+        return policies
+
+    def sync_internal(self, callees: dict[str, list[str]]) -> int:
+        """把這個 namespace 的互連規則對齊 `callees`：該有的建 / 換，多的刪。回傳現在有幾條。"""
+        desired = {p["metadata"]["name"]: p for p in self.render_internal(callees)}
+        for body in desired.values():
+            self._upsert(body, self.net.create_namespaced_network_policy,
+                         self.net.replace_namespaced_network_policy)
+        existing = self.net.list_namespaced_network_policy(
+            self.namespace, label_selector=f"{KIND_LABEL}={CALLERS_POLICY_KIND}").items
+        for policy in existing:
+            if policy.metadata.name not in desired:
+                self._delete(self.net.delete_namespaced_network_policy, policy.metadata.name)
+        return len(desired)
 
     # ── image ──────────────────────────────────────────────────────────
 
@@ -1171,6 +1239,7 @@ class K3sAppsDriver:
         for job in self.batch.list_namespaced_job(self.namespace, label_selector=f"{APP_LABEL}={app_name}").items:
             self.delete_job(job.metadata.name)
         self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
+        self._delete(self.net.delete_namespaced_network_policy, f"{name}-callers")
         self.prune_env_secrets(app_name, keep=set())
 
 

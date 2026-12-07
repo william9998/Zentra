@@ -408,6 +408,10 @@ def cmd_apps_get(client: Client, args: argparse.Namespace) -> int:
     if app.get("description"):
         print(f"description: {app['description']}")
     print(f"url:         {app.get('endpoint') or '-'}")
+    if app.get("internal_url"):
+        callers = ((live or {}).get("spec") or {}).get("callers") or []
+        who = ("whole project" if "*" in callers else ", ".join(callers)) if callers else "nobody (spec.callers)"
+        print(f"internal:    {app['internal_url']}  callable by {who}")
     print(f"live:        " + (f"revision {live['revision']}  {short_image(live['image_ref'])}" if live else "-"))
     if latest:
         print(f"last deploy: {latest['status']}  revision {latest['revision']}  {when(latest['created_at'])}"

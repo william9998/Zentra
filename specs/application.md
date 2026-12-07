@@ -64,7 +64,7 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 **k3s 上**（`apps/sandbox/drivers/k3s_apps.py` 的 `ensure_namespace`；建立 / 修改專案時與每次部署、執行前都會確保一次）：
 namespace 帶 Pod Security `restricted`；網路規則同 `zentra-apps`（全擋 + 只准入口連進來）；worker 的權限是 RoleBinding → ClusterRole `zentra-app-manager`；預設 ServiceAccount 不掛 token；ResourceQuota。
 worker 能建 namespace 與綁權限，但 k3s 的准入規則（`deploy/k3s/manifests/35-projects.yaml`）限制它：只能碰 `zentra-apps-*` 的 namespace、一定帶 `restricted`；RoleBinding 只能建在 `zentra-apps-*`、只能綁 `zentra-app-manager` 給它自己。
-不同專案的 Application 之間不能互連（namespace 預設全擋），同一個專案裡也一樣（同專案互連還沒做）。
+不同專案的 Application 之間不能互連（namespace 預設全擋）；同一個專案裡，被呼叫的一方用 `spec.callers` 開放（見〈專案內互連〉）。
 
 **權限**：限定權限的 token 可以限定專案（`specs/api.md`〈認證〉），MCP key 的管理工具也可以（`specs/mcp.md`〈管理 Application〉）；都包含之後在那些專案新建的 Application。
 
@@ -89,14 +89,15 @@ worker 能建 namespace 與綁權限，但 k3s 的准入規則（`deploy/k3s/man
 | `resources.memory` | `512Mi` | 上限也是保留量，32Mi–2Gi；超過容器被殺掉重啟 |
 | `env` | `{}` | 明文、會進容器，也會出現在 API 回應；≤ 100 個，名稱 `^[A-Za-z_][A-Za-z0-9_]*$`，值 ≤ 4096 字。**機密放 `secrets`** |
 | `secrets` | `{}` | 環境變數名 → 機密名稱（見〈機密〉）；≤ 50 個；同一個名字不能同時在 `env` 和 `secrets` |
-| `expose` | `public` | `public` = 對外網址；`none` = 不開網址 |
+| `expose` | `public` | `public` = 對外網址；`none` = 不開網址（加上 `callers` 就是只給專案內部用的服務） |
+| `callers` | `[]` | 同專案裡哪些 Application 可以呼叫它（`["*"]` = 整個專案），見〈專案內互連〉。只有服務類型有 |
 | `egress` | `[]` | 允許連出的 IPv4 網段，≤ 20 條；`ports` 空 = 所有 port。有任何一條就同時開 DNS |
 | `job` | 排程工作才有 | 見〈排程工作〉。其他類型帶了 `422` |
 | `rollout` | 背景工作才有，`start_first` | 見〈背景工作〉。其他類型帶了 `422` |
 
 各類型用不到的欄位：明寫了 `422`，沒寫就不存。
-- 排程工作不用 `port`、`health_path`、`mcp_path`、`replicas`、`expose`、`rollout`。
-- 背景工作不用 `port`、`health_path`、`mcp_path`、`expose`、`job`。
+- 排程工作不用 `port`、`health_path`、`mcp_path`、`replicas`、`expose`、`callers`、`rollout`。
+- 背景工作不用 `port`、`health_path`、`mcp_path`、`expose`、`callers`、`job`。
 - `resources`、`env`、`secrets`、`egress` 每種都用。
 
 ## 私有 registry（BYOR）
@@ -290,12 +291,46 @@ k3s：有排程 → CronJob `app-<name>`（照排程建 Job `app-<name>-<分鐘�
 
 | | Agent 容器（`zentra-agents`） | Application（`zentra-apps` 與 `zentra-apps-*`） |
 |---|---|---|
-| 連進來 | 不行 | 只有入口（Traefik）可以 |
-| 連出去 | 只有 app 的 `:8001` | 預設全擋（含 DNS），照 `spec.egress` 逐條開 |
+| 連進來 | 不行 | 入口（Traefik），加上同專案裡 `spec.callers` 列名的 Application |
+| 連出去 | 只有 app 的 `:8001` | 預設全擋（含 DNS），照 `spec.egress` 逐條開；被別人列為 callers 的，另外連得到那些 app（含 DNS） |
 | 平台網段 | 擋 | **永遠擋**，不管規則怎麼寫：`APPS_EGRESS_DENY_CIDRS`（主機 `192.168.5.2`、Pod / Service 網段、metadata）+ 每個節點的 IP |
 
 整條落在平台網段裡的規則：API 回 `422`（節點 IP 這種只有 k3s 知道的，worker 直接略過並記 log）。
 比平台網段大的規則（例 `0.0.0.0/0`）會自動把平台那段挖掉。實測（2026-12-06）`0.0.0.0/0` 時：外網通，postgres / redis / app、k3s API（Service 位址與節點位址）、kubelet、metadata 都擋。
+
+## 專案內互連
+
+同一個專案裡，**被呼叫的一方**決定誰能連它：
+
+```json
+{ "port": 8080, "expose": "none", "callers": ["web"] }
+```
+
+- 呼叫的一方用**專案內網址** `http://app-<名稱>`（Service `app-<名稱>`:80 → 容器的 port；同一個 namespace，短名稱就解析得到）。
+  Application 的回應有 `internal_url`；背景工作、排程工作是 `null`（不開 port，不能被呼叫，但可以呼叫別人）。
+- `callers`：同專案、**已經存在**的 Application 名稱，≤ 50 個；`["*"]` = 整個專案（不能和名稱混寫）；空 = 誰都不行（預設，和沒有這個功能時一樣）。
+  別的專案、不存在的名稱、寫自己 → `422`（`details.field = "spec.callers"`，找不到的在 `details.missing`）。
+  只在寫入時檢查：之後被刪掉的名稱留著沒有作用（沒有那個 app 的 Pod）。
+- 和 `egress` 一樣是 spec 的一部分：**下次部署才生效**，`deploy` 權限就能改。看的是**線上版本**的 `callers`。
+- 跨專案永遠不行。平台網段照樣擋：開的只有「同 namespace、被列名的 app」這一條路。
+- 流量統計（〈用量與流量〉、Grafana）只算經過入口的請求，專案內互相呼叫不算。
+
+k3s 上兩種規則，缺一不可（namespace 預設兩個方向都擋），由 worker 的 `zentra.project.network` 照每個 Application
+線上版本的 `callers` 對齊（部署成功、刪除 Application 之後各跑一次；冪等）：
+
+| NetworkPolicy | 管什麼 |
+|---|---|
+| `app-<名稱>-callers`（被呼叫的一方，有 `callers` 才有） | 只准列名的 app 的 Pod 連進它的 port（`["*"]` = 這個 namespace 裡平台管的全部 Pod） |
+| `internal-callers`（每個 namespace 一條，有人被列名才有） | 被列名的 app 可以連出到「有開放的 app 的 Pod」，加上 DNS（只到 CoreDNS） |
+
+**DNS 只開給參與互連的 app**：能查 DNS 的程式可以把少量資料藏在查詢的名字裡送出去，所以沒被列為 callers 的 app
+維持「連外全擋（含 DNS）」。
+
+實測（2026-12-07，專案 `net-a`：`web`、`other`、`backend`（`expose: none`、`callers: ["web"]`），`net-b`：`outsider`）：
+`web` → `http://app-backend/` 200；`other` → 同一個網址查不到名稱、直接打 Service IP 被拒；`outsider`（別的專案）→ 查不到、打 IP 被拒；
+`web` → `app-other`（沒開放）、主機上的 app、k3s API（`10.43.0.1`）、外網都被拒。`callers: ["*"]` 後 `other` 連得到、`outsider` 仍然不行；
+排程工作當呼叫方（`PROBE=app-backend:80`）連得到。存了 spec 但還沒部署時不生效；拿掉 `callers` 再部署、或刪掉 `backend`，兩條規則都跟著收掉。
+沒寫 `callers` 的既有 Application 用同一個 image 重新部署，不會多出新版本（空的 `callers` 不進 spec）。
 
 ## 對外網址
 
