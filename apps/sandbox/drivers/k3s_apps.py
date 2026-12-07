@@ -5,8 +5,8 @@
 | 資源 | 用途 |
 |---|---|
 | Deployment | 跑使用者的 image；新版本先起來、通過健康檢查才收舊的 |
-| Service | 叢集內的固定位址（:80 → 容器的 port） |
-| Ingress | 對外網址 `<name>.<domain>`（`expose = public` 才有） |
+| Service | 叢集內的固定位址（:80 → 容器的 port）。背景工作沒有 |
+| Ingress | 對外網址 `<name>.<domain>`（`expose = public` 才有）。背景工作沒有 |
 | NetworkPolicy `app-<name>-egress` | 使用者允許的連出網段（有規則才有；namespace 預設全擋） |
 | CronJob（排程工作、有排程才有） | 照 `spec.job.schedule` 建 Job；手動 / 重跑直接建 Job `app-<name>-r-<id>` |
 | Secret `app-<name>-env-<部署 id>` | `spec.secrets` 的值（有引用才有）。每次部署一份、建了就不改（immutable） |
@@ -20,6 +20,14 @@ Pod proxy 實際打過 `initialize` / `tools/list`（`apps/sandbox/mcp_probe.py`
 - 部署時 `wait_rollout` 檢查新 Pod：健康檢查過了之後 `MCP_CHECK_GRACE_SECONDS` 內還不通過 → 失敗（stage `MCP`）。
 - 之後才冒出來的 Pod（被重排、刪掉重建）由 worker 每 5 秒的 `reconcile_mcp_gates` 補檢查，
   不然它永遠不會接流量。
+
+## 背景工作（`type = worker`）
+
+和服務一樣是 Deployment，但不聽 port：沒有健康檢查、Service、Ingress。
+「啟動成功」= 容器連續跑 `WORKER_STABLE_SECONDS` 秒沒結束（`minReadySeconds`）；期間當掉就從頭算，
+重啟 `MAX_RESTARTS_DURING_ROLLOUT` 次判失敗。程式卡住但沒結束，平台看不出來。
+換版看 `spec.rollout`：`start_first` 同服務（新舊會同時跑幾秒）；`stop_first` 用 Recreate（先收舊的，
+同時只有一份；新版失敗時 worker 重新套舊版，舊版要重新起來）。
 
 機密每次部署凍結一份：新版失敗退回舊版時，舊版拿回的是**它當時的值**，不是剛換的新值。
 上線結束後只留線上那次部署的一份，其餘刪掉。
@@ -58,6 +66,8 @@ KIND_LABEL = "zentra.io/kind"
 #: Application 的類型（api / mcp / agent），放在 Pod 上，撿漏時不用讀 DB。
 TYPE_LABEL = "zentra.io/type"
 MCP_GATE = "zentra.io/mcp-ready"
+#: 背景工作連續跑多久沒當掉才算啟動成功。
+WORKER_STABLE_SECONDS = 10
 MCP_PATH_ANNOTATION = "zentra.io/mcp-path"
 DEFAULT_MCP_PATH = "/mcp"
 #: 健康檢查過了之後，MCP 檢查最多再等這麼久（程式可能還在載入工具）。
@@ -114,6 +124,10 @@ class AppTarget:
     pull_secret: str | None = None
     #: Application 的類型。`mcp` 會多一道 MCP 檢查。
     app_type: str = "api"
+
+    @property
+    def is_worker(self) -> bool:
+        return self.app_type == "worker"
 
     @property
     def mcp_path(self) -> str | None:
@@ -231,6 +245,8 @@ class K3sAppsDriver:
 
     def render_deployment(self, target: AppTarget, *, timeout_seconds: int) -> dict[str, Any]:
         """同一個 target 一定產生同一份 Pod 範本：退回舊版時 k3s 會直接沿用舊版那組 Pod。"""
+        if target.is_worker:
+            return self._render_worker(target, timeout_seconds=timeout_seconds)
         spec = target.spec
         name = resource_name(target.name)
         probe: dict[str, Any] = (
@@ -270,6 +286,32 @@ class K3sAppsDriver:
                 "template": {
                     "metadata": {"labels": pod_labels, "annotations": pod_annotations},
                     "spec": self._pod_spec(target, app, **gates),
+                },
+            },
+        }
+
+    def _render_worker(self, target: AppTarget, *, timeout_seconds: int) -> dict[str, Any]:
+        """背景工作：沒有 port、沒有健康檢查。容器在跑就算就緒，再撐 `WORKER_STABLE_SECONDS` 秒才算可用。"""
+        labels = self._labels(target)
+        if target.spec.get("rollout") == "stop_first":
+            # 先收舊的再起新的：同時只會有一份在跑（例：聊天機器人同時兩份會互搶訊息）。
+            strategy: dict[str, Any] = {"type": "Recreate"}
+        else:
+            strategy = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}
+        return {
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": resource_name(target.name), "namespace": self.namespace, "labels": labels},
+            "spec": {
+                "replicas": target.spec["replicas"],
+                "selector": {"matchLabels": {APP_LABEL: target.name}},
+                "strategy": strategy,
+                "minReadySeconds": WORKER_STABLE_SECONDS,
+                "progressDeadlineSeconds": timeout_seconds,
+                "revisionHistoryLimit": 5,
+                "template": {
+                    "metadata": {"labels": {**labels, DEPLOYMENT_LABEL: target.deployment_id},
+                                 "annotations": {REVISION_ANNOTATION: str(target.revision)}},
+                    "spec": self._pod_spec(target, self._app_container(target)),
                 },
             },
         }
@@ -630,7 +672,7 @@ class K3sAppsDriver:
     # ── 套用 ───────────────────────────────────────────────────────────
 
     def apply(self, target: AppTarget, *, timeout_seconds: int) -> None:
-        """把 target 寫進 k3s（不等它上線）。順序：網路規則 → Deployment → Service → Ingress。"""
+        """把 target 寫進 k3s（不等它上線）。順序：網路規則 → Deployment → Service → Ingress（背景工作沒有後兩個）。"""
         name = resource_name(target.name)
         try:
             egress = self.render_egress(target, extra_deny=self._node_networks())
@@ -641,6 +683,11 @@ class K3sAppsDriver:
                              self.net.replace_namespaced_network_policy)
             self._upsert(self.render_deployment(target, timeout_seconds=timeout_seconds),
                          self.apps.create_namespaced_deployment, self.apps.replace_namespaced_deployment)
+            if target.is_worker:
+                # 背景工作沒有 port，也就沒有 Service、網址。
+                self._delete(self.net.delete_namespaced_ingress, name)
+                self._delete(self.core.delete_namespaced_service, name)
+                return
             # Service 的 clusterIP 是 k3s 指派、不能改，所以用 patch 不用整份取代。
             self._upsert(self.render_service(target), self.core.create_namespaced_service,
                          self.core.patch_namespaced_service)
@@ -831,9 +878,11 @@ class K3sAppsDriver:
                         f"{_FATAL_WAITING[waiting.reason]}（{waiting.reason}）: {(waiting.message or '')[:300]}",
                         stage="ROLLOUT", details=self._pod_details(target))
                 if int(status.restart_count or 0) >= MAX_RESTARTS_DURING_ROLLOUT:
-                    raise RolloutFailed(
-                        f"the container restarted {status.restart_count} times while starting",
-                        stage="ROLLOUT", details=self._pod_details(target))
+                    message = (f"the worker exited {status.restart_count} times before it had kept running for "
+                               f"{WORKER_STABLE_SECONDS} seconds; a worker must keep running"
+                               if target.is_worker else
+                               f"the container restarted {status.restart_count} times while starting")
+                    raise RolloutFailed(message, stage="ROLLOUT", details=self._pod_details(target))
 
     def _pod_details(self, target: AppTarget) -> dict[str, Any]:
         """失敗時附上的線索：每個 Pod 的狀態、上次結束原因（例 OOMKilled）、最後幾行 log。"""

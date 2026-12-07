@@ -1,10 +1,11 @@
-# Application：自己開 port 的服務（API / MCP / Agent）與排程工作（CronJob）
+# Application：自己開 port 的服務（API / MCP / Agent）、排程工作（CronJob）與背景工作（Worker）
 
 Agent（`specs/agent.md`）是「平台收請求、容器來拿工作」。Application 相反：**容器自己聽一個 port**，平台把它部署到 k3s、給一個對外網址。
 排程工作（`cronjob`）則是跑完就結束的程式：照排程或手動觸發，每次執行留紀錄（見〈排程工作〉）。
+背景工作（`worker`）一直跑、但不聽 port、沒有網址，例如處理佇列、聊天機器人（見〈背景工作〉）。
 不需要 Zentra SDK，任何語言、任何框架都可以。只跑在 k3s（`deploy/k3s/README.md`），Docker 模式沒有 Application。
 
-範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· `examples/hello-cronjob/`（排程工作）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow + 任何 CI 都能用的 `zentra-deploy.sh`）。
+範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· `examples/hello-cronjob/`（排程工作）· `examples/hello-worker/`（背景工作）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow + 任何 CI 都能用的 `zentra-deploy.sh`）。
 Console：`/console/applications`（清單、建立、私有 registry）· `/console/applications/{name}`（部署、紀錄與失敗原因、版本與回滾、執行狀況、log、機密、設定、刪除；排程工作另有執行紀錄、立刻跑、重跑、暫停排程）。
 
 程式：REST `apps/api/routers/applications.py` · 邏輯 `apps/api/services/applications.py` · 加密 `apps/api/services/apps_vault.py` · 部署任務 `apps/worker/tasks/applications.py` · k3s 資源 `apps/sandbox/drivers/k3s_apps.py`。
@@ -35,7 +36,8 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 類型：
 - 服務 `api` / `mcp` / `agent`：常駐、聽 port。`mcp` 每次部署多一道 MCP 檢查（見〈MCP 檢查〉）；`api` / `agent` 只是標示。
 - 排程工作 `cronjob`：見〈排程工作〉。定時跑、只手動跑（不設排程）都是這個類型。原本另有 `etl`，和 `cronjob` 運作完全相同，已併入（migration 0018 把既有的 `etl` 改成 `cronjob`）。
-- 類型建立後不能改。Worker（常駐、不對外）是下一階段。
+- 背景工作 `worker`：見〈背景工作〉。
+- 類型建立後不能改。
 
 ## spec
 
@@ -60,9 +62,13 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 | `secrets` | `{}` | 環境變數名 → 機密名稱（見〈機密〉）；≤ 50 個；同一個名字不能同時在 `env` 和 `secrets` |
 | `expose` | `public` | `public` = 對外網址；`none` = 不開網址 |
 | `egress` | `[]` | 允許連出的 IPv4 網段，≤ 20 條；`ports` 空 = 所有 port。有任何一條就同時開 DNS |
-| `job` | 排程工作才有 | 見〈排程工作〉。服務類型帶了 `422` |
+| `job` | 排程工作才有 | 見〈排程工作〉。其他類型帶了 `422` |
+| `rollout` | 背景工作才有，`start_first` | 見〈背景工作〉。其他類型帶了 `422` |
 
-排程工作不用 `port`、`health_path`、`mcp_path`、`replicas`、`expose`：明寫了 `422`，沒寫就不存。`resources`、`env`、`secrets`、`egress` 兩種都用。
+各類型用不到的欄位：明寫了 `422`，沒寫就不存。
+- 排程工作不用 `port`、`health_path`、`mcp_path`、`replicas`、`expose`、`rollout`。
+- 背景工作不用 `port`、`health_path`、`mcp_path`、`expose`、`job`。
+- `resources`、`env`、`secrets`、`egress` 每種都用。
 
 ## 私有 registry（BYOR）
 
@@ -196,6 +202,41 @@ api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（�
 
 k3s：有排程 → CronJob `app-<name>`（照排程建 Job `app-<name>-<分鐘數>`）；手動 / 重跑 → worker 直接建 Job `app-<name>-r-<id>`。沒有排程就沒有 CronJob。
 
+## 背景工作（`type = worker`）
+
+一直跑的程式，但不聽 port、沒有網址：處理佇列、定期抓資料、Telegram / Discord 機器人。部署、版本、回滾、機密、狀態、log、連外規則都和服務一樣，只是 k3s 上沒有 Service 和 Ingress，`endpoint` 一律 `null`。
+
+```json
+{ "replicas": 1, "rollout": "start_first",
+  "resources": { "cpu": "500m", "memory": "512Mi" },
+  "env": { "QUEUE": "emails" }, "egress": [{ "cidr": "0.0.0.0/0" }] }
+```
+
+**怎樣算啟動成功：** 沒有 port 可以問，所以看容器有沒有撐住：**連續跑 10 秒沒結束**就算成功（k3s `minReadySeconds`）。10 秒內結束就從頭算，重啟 3 次判失敗（stage `ROLLOUT`，`details.pods` 附最後幾行 log）。
+- 程式自己正常結束（結束代碼 0）也算當掉：背景工作應該一直跑。跑完就結束的用 `cronjob`。
+- 上線之後當掉由 k3s 重啟，`/status` 看得到重啟次數。
+- 程式卡住但沒結束（例 死結），平台看不出來；要等 P2 監控。
+
+**換版方式（`rollout`）：**
+
+| 值 | 做法 | 適合 |
+|---|---|---|
+| `start_first`（預設） | 新的先起來、穩定 10 秒後才停舊的。不中斷，但換版時新舊兩版**同時跑約 10 秒** | 一般佇列程式（同時兩份一起拿工作沒問題） |
+| `stop_first` | 先停舊的、再起新的（k3s `Recreate`）。保證同時只有一份，中間停幾秒 | 同時兩份會出錯的程式，例 聊天機器人（會互搶訊息） |
+
+- 停舊版時容器先收到 SIGTERM，有 30 秒把手上的工作做完，之後才被強制結束。
+- `stop_first` 換版失敗：舊版已經停了，平台重新起舊版，所以**中間會停一分多鐘**（新版要先當掉 3 次才判失敗）。
+- 換版方式記在每個版本裡：回滾到某一版就用那一版的方式。
+
+實測（2026-12-07，`examples/hello-worker`）：
+- 第一次部署約 16 秒上線（啟動幾秒＋穩定 10 秒）；k3s 只有 Deployment，沒有 Service、Ingress。
+- `CRASH_AFTER=0`（一啟動就當掉）、`CRASH_AFTER=5`（撐不到 10 秒）：都判失敗，線上那個 Pod 從頭到尾沒被動過。
+- `start_first`：新版 06:25:00 起來，舊版處理到 06:25:09 才收到 SIGTERM、做完手上那筆結束，重疊約 10 秒。
+- `stop_first`：舊版 06:25:22 收尾結束，新版 06:25:28 才起來，沒有重疊。新版一啟動就當掉 → 失敗，舊版重新起來、線上版本不變。
+- 回滾到 `start_first` 的版本：k3s 換回 RollingUpdate。
+- 連外開 `0.0.0.0/0`：平台 redis（`192.168.5.2:6379`）照樣擋，`1.1.1.1:443` 連得到。
+- 同 image、同設定重新部署既有的 `api`：版本號不變（`rollout` 沒設不會存進 spec）。
+
 ## 網路（和 Agent 是兩套規則）
 
 | | Agent 容器（`zentra-agents`） | Application（`zentra-apps`） |
@@ -222,7 +263,7 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
         → FAILED：線上留在原本的版本（第一次部署就整組收掉）
 ```
 
-- **新的先起來、通過健康檢查才收舊的**，新版壞掉時舊版一直在服務。實測（2026-12-06）：換版期間每 0.2 秒打一次，0 失敗；新版一啟動就掛時舊版 48/48 成功。
+- **新的先起來、通過健康檢查才收舊的**，新版壞掉時舊版一直在服務（背景工作看 `rollout`，見〈背景工作〉）。實測（2026-12-06）：換版期間每 0.2 秒打一次，0 失敗；新版一啟動就掛時舊版 48/48 成功。
 - 判失敗：拉不到 image、容器設定錯、啟動時重啟 3 次、netguard 確認不了隔離、MCP 檢查沒過（`type = mcp`）、`APPS_ROLLOUT_TIMEOUT_SECONDS`（300）內沒就緒。
   `error.code = DEPLOYMENT_FAILED`，`details.stage` ∈ `CONFIG`（k3s 沒設定、registry 憑證或機密解不開、機密被刪了）/ `IMAGE`（平台不符）/ `APPLY`（k3s 拒絕資源）/ `ROLLOUT` / `MCP`（見〈MCP 檢查〉），`details.pods` 附每個 Pod 的狀態、上次結束原因（例 `OOMKilled`）與最後 20 行 log。
 - 同一個 Application 同時只有一筆 `IN_PROGRESS`。排隊時又有更新的進來，舊的變 `SUPERSEDED`（CI 連推三次只部署第一筆和最後一筆）。

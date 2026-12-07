@@ -799,6 +799,8 @@ class EgressAllowRule(StrictRequest):
 _CRON_MACROS = {"@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"}
 #: 排程工作的欄位以外、只有服務才用的 spec 欄位（排程工作不能設）。
 SERVICE_ONLY_SPEC_FIELDS = ("port", "health_path", "mcp_path", "replicas", "expose")
+#: 背景工作（worker）沒有 port、沒有網址，這些欄位不能設。
+NO_PORT_SPEC_FIELDS = ("port", "health_path", "mcp_path", "expose")
 
 
 class JobSpec(StrictRequest):
@@ -850,7 +852,8 @@ class JobSpec(StrictRequest):
 class ApplicationSpec(StrictRequest):
     """一個 Application 怎麼跑。存進 revision 後不再改變。
 
-    服務（api / mcp / agent）用 port、health_path、replicas、expose；排程工作（cronjob）用 `job`。
+    服務（api / mcp / agent）用 port、health_path、replicas、expose；排程工作（cronjob）用 `job`；
+    背景工作（worker）用 replicas、`rollout`，沒有 port 與網址。
     """
 
     #: 容器自己監聽的 port。容器不是 root，所以要 ≥ 1024。
@@ -872,6 +875,10 @@ class ApplicationSpec(StrictRequest):
     egress: list[EgressAllowRule] = Field(default_factory=list, max_length=20)
     #: 排程工作的設定（type = cronjob 才有，省略 = 全用預設）。
     job: JobSpec | None = None
+    #: 背景工作（type = worker）換版的方式：`start_first` = 新的先起來、穩定了才停舊的（不中斷，
+    #: 但會有幾秒新舊同時在跑）；`stop_first` = 先停舊的再起新的（保證同時只有一份，中間會停幾秒，
+    #: 新版失敗時舊版要重新起來）。省略 = `start_first`。
+    rollout: Literal["start_first", "stop_first"] | None = None
 
     @field_validator("env")
     @classmethod

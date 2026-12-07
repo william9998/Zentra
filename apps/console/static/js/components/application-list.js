@@ -3,7 +3,7 @@
 // 建立只登記名稱與基本設定，不會部署：部署在詳細頁（或 CI）帶 image 才發生。
 // 所有使用者字串一律 textContent。
 
-import { ApiError, createApplication, isJobApp, listApplications } from '../api.js';
+import { ApiError, createApplication, isJobApp, isWorkerApp, listApplications } from '../api.js';
 import { createErrorBox, el } from '../dom.js';
 import { statusNode } from './app-common.js';
 
@@ -31,6 +31,7 @@ const FRAME = `
             <option value="mcp">MCP</option>
             <option value="agent">Agent</option>
             <option value="cronjob">CronJob（排程或手動執行，跑完就結束）</option>
+            <option value="worker">Worker（背景工作，一直跑、沒有網址）</option>
           </select>
         </div>
         <div class="field" data-job-field hidden>
@@ -46,6 +47,17 @@ const FRAME = `
           <input type="text" id="app-timezone" autocomplete="off" spellcheck="false" value="UTC"
                  aria-describedby="app-timezone-hint">
           <p class="field-hint" id="app-timezone-hint">排程照這個時區算，例 UTC、Asia/Taipei。</p>
+        </div>
+        <div class="field" data-worker-field hidden>
+          <label for="app-rollout">換版方式</label>
+          <select id="app-rollout" aria-describedby="app-rollout-hint">
+            <option value="start_first">先起新的、再停舊的（不中斷）</option>
+            <option value="stop_first">先停舊的、再起新的（同時只有一份）</option>
+          </select>
+          <p class="field-hint" id="app-rollout-hint">
+            先起新的：換版時有幾秒新舊兩版一起跑，一般佇列程式沒問題。聊天機器人這類同時兩份會互搶訊息的，選先停舊的（中間會停幾秒）。
+            新版連續跑 10 秒沒當掉才算成功。
+          </p>
         </div>
         <div class="field" data-service-field>
           <label for="app-port">容器聽的 port</label>
@@ -120,6 +132,8 @@ export function mount(root) {
         const text = !app.schedule.schedule ? '只能手動觸發'
           : app.schedule.schedule + '（' + app.schedule.timezone + '）' + (app.schedule.paused ? ' 已暫停' : '');
         row.appendChild(el('span', 'mono text-secondary', text));
+      } else if (isWorkerApp(app.type)) {
+        row.appendChild(el('span', 'text-secondary', '背景執行，沒有網址'));
       } else if (app.endpoint) {
         const url = el('a', 'mono text-break', app.endpoint);
         url.href = app.endpoint;
@@ -162,6 +176,7 @@ export function mount(root) {
         mcpPath: root.querySelector('#app-mcp-path').value.trim(),
         schedule: root.querySelector('#app-schedule').value.trim(),
         timezone: root.querySelector('#app-timezone').value.trim(),
+        rollout: root.querySelector('#app-rollout').value,
       });
       location.assign('/console/applications/' + encodeURIComponent(app.name));
     } catch (error) {
@@ -177,9 +192,11 @@ export function mount(root) {
   const mcpField = root.querySelector('[data-mcp-field]');
   const onType = () => {
     const job = isJobApp(typeSelect.value);
+    const worker = isWorkerApp(typeSelect.value);
     mcpField.hidden = typeSelect.value !== 'mcp';
     for (const field of root.querySelectorAll('[data-job-field]')) field.hidden = !job;
-    for (const field of root.querySelectorAll('[data-service-field]')) field.hidden = job;
+    for (const field of root.querySelectorAll('[data-worker-field]')) field.hidden = !worker;
+    for (const field of root.querySelectorAll('[data-service-field]')) field.hidden = job || worker;
   };
   typeSelect.addEventListener('change', onType);
   form.addEventListener('submit', onSubmit);

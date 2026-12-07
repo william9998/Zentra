@@ -887,6 +887,8 @@ export const DEPLOYMENT_STATUS = Object.freeze({
 /** 排程工作（跑完就結束，照排程或手動觸發）。和服務（常駐、有網址）走不同的畫面。 */
 export const JOB_APP_TYPES = Object.freeze(['cronjob']);
 export const isJobApp = (type) => JOB_APP_TYPES.includes(type);
+/** 背景工作：常駐、不聽 port、沒有網址。 */
+export const isWorkerApp = (type) => type === 'worker';
 
 /** 排程工作一次執行的狀態（和 Agent 的 Run 是不同的東西）。 */
 export const JOB_RUN_STATUS = Object.freeze({
@@ -1015,6 +1017,9 @@ export async function createApplication(values) {
     // 排程工作沒有 port / 健康檢查 / 網址；排程留空 = 只能手動觸發。
     spec = { job: { timezone: values.timezone || 'UTC' } };
     if (values.schedule) spec.job.schedule = values.schedule;
+  } else if (isWorkerApp(values.type)) {
+    // 背景工作沒有 port / 健康檢查 / 網址；連續跑 10 秒沒當掉就算啟動成功。
+    spec = { rollout: values.rollout || 'start_first' };
   } else {
     spec = { port: values.port };
     if (values.healthPath) spec.health_path = values.healthPath;

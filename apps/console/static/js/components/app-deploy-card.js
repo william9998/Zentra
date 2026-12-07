@@ -55,6 +55,10 @@ export function mount(root, props = {}) {
     root.querySelector('[data-deploy-mode-hint]').textContent =
       '部署只是換掉下次執行要用的版本，不會現在就跑（要驗證就到下面按「立刻跑一次」）。';
     root.querySelector('[data-rev-mode-hint]').textContent = '下一次執行起用那一版，不會現在就跑';
+  } else if (props.isWorker) {
+    root.querySelector('[data-deploy-mode-hint]').textContent =
+      '新版本連續跑 10 秒沒當掉才算成功，失敗就回到原本的版本（換版方式是「先停舊的」時，中間會停幾秒）。';
+    root.querySelector('[data-rev-mode-hint]').textContent = '一樣跑穩了才算成功';
   }
   const deployError = root.querySelector('[data-deploy-error]');
   const deployList = root.querySelector('[data-deploy-list]');

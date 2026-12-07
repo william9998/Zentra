@@ -25,6 +25,7 @@ from apps.api.schemas import (
     APPLICATION_MAX_SECRETS,
     APPLICATION_SECRET_NAME_PATTERN,
     ApplicationResponse,
+    NO_PORT_SPEC_FIELDS,
     SERVICE_ONLY_SPEC_FIELDS,
     ApplicationRevisionResponse,
     ApplicationRunResponse,
@@ -62,25 +63,37 @@ def is_job(app_type: str) -> bool:
     return ApplicationType(app_type).is_job
 
 
+def _reject(spec: ApplicationSpec, fields: tuple[str, ...], why: str) -> None:
+    given = [field for field in fields if field in spec.model_fields_set]
+    if given:
+        raise ZentraError(ErrorCode.VALIDATION_ERROR, f"{', '.join(given)}: {why}", 422,
+                          details={"field": f"spec.{given[0]}"})
+
+
 def check_spec(spec: ApplicationSpec, app_type: str) -> dict[str, Any]:
     """平台設定相關的檢查（schema 檢查不到的部分），回傳要存的 dict。
 
-    排程工作（cronjob）不用 port、健康檢查、網址：明寫了就 422，沒寫就不存；`job` 省略 = 全用預設。
-    服務類型不能有 `job`。
+    各類型用不到的欄位：明寫了就 422，沒寫就不存。
+    - 排程工作（cronjob）：沒有 port、健康檢查、網址、副本數；`job` 省略 = 全用預設。
+    - 背景工作（worker）：沒有 port、健康檢查、網址；`rollout` 省略 = `start_first`。
+    - 服務：不能有 `job`、`rollout`。
     """
-    if is_job(app_type):
-        given = sorted(set(SERVICE_ONLY_SPEC_FIELDS) & spec.model_fields_set)
-        if given:
-            raise ZentraError(
-                ErrorCode.VALIDATION_ERROR,
-                f"{', '.join(given)} only apply to services; a {app_type} has no port or URL "
-                "(set spec.job for its schedule)", 422, details={"field": f"spec.{given[0]}"})
+    kind = ApplicationType(app_type)
+    if kind.is_job:
+        _reject(spec, (*SERVICE_ONLY_SPEC_FIELDS, "rollout"),
+                f"a {app_type} has no port or URL and runs to completion (set spec.job for its schedule)")
         if spec.job is None:
             spec = spec.model_copy(update={"job": JobSpec()})
-    elif spec.job is not None:
-        raise ZentraError(ErrorCode.VALIDATION_ERROR,
-                          f"spec.job only applies to cronjob applications, not {app_type}", 422,
-                          details={"field": "spec.job"})
+    elif kind.is_worker:
+        _reject(spec, NO_PORT_SPEC_FIELDS,
+                "a worker does not listen on a port and has no URL; it counts as started once it has "
+                "kept running for 10 seconds")
+        _reject(spec, ("job",), "a worker runs all the time; use a cronjob application for a schedule")
+        if spec.rollout is None:
+            spec = spec.model_copy(update={"rollout": "start_first"})
+    else:
+        _reject(spec, ("job",), f"only cronjob applications have a schedule, not {app_type}")
+        _reject(spec, ("rollout",), f"only worker applications choose a rollout, not {app_type}")
     settings = get_settings()
     if spec.replicas > settings.apps_max_replicas:
         raise ZentraError(
@@ -100,9 +113,9 @@ def check_spec(spec: ApplicationSpec, app_type: str) -> dict[str, Any]:
                     422,
                     details={"field": f"spec.egress[{index}].cidr"})
     stored = spec_dict(spec)
-    if is_job(app_type):
-        for field in SERVICE_ONLY_SPEC_FIELDS:
-            stored.pop(field, None)
+    unused = SERVICE_ONLY_SPEC_FIELDS if kind.is_job else NO_PORT_SPEC_FIELDS if kind.is_worker else ()
+    for field in unused:
+        stored.pop(field, None)
     return stored
 
 
@@ -110,7 +123,7 @@ def spec_dict(spec: ApplicationSpec) -> dict[str, Any]:
     """要存、要算雜湊的 spec。`mcp_path` 沒設就不放這個鍵：加這個欄位之前存的 spec 雜湊不變，
     同 image 重新部署不會多出一個版本，舊的 Idempotency-Key 也照樣對得上。"""
     stored = spec.model_dump(mode="json")
-    for optional in ("mcp_path", "job"):  # 沒設就不放（理由同上；job 只有排程工作有）
+    for optional in ("mcp_path", "job", "rollout"):  # 沒設就不放（理由同上；job、rollout 只有特定類型有）
         if stored.get(optional) is None:
             stored.pop(optional, None)
     return stored
