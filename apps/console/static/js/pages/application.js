@@ -1,7 +1,7 @@
 // Application 詳細頁：/console/applications/{name}（specs/application.md）。
 // 名稱從網址讀（沒有前端路由器）。
 
-import { ApiError, clientError, getApplication, isJobApp } from '../api.js';
+import { ApiError, clientError, getApplication, isJobApp, isWorkerApp } from '../api.js';
 import { onLeave } from '../components/app-common.js';
 import { mount as mountDeploy } from '../components/app-deploy-card.js';
 import { mount as mountRuns } from '../components/app-runs-card.js';
@@ -75,6 +75,9 @@ async function main() {
       endpoint.textContent = !s.schedule ? '沒有排程（只能手動觸發）'
         : s.schedule + '（' + s.timezone + '）' + (s.paused ? '，已暫停'
           : s.nextRunAt ? '，下一次 ' + formatDateTime(s.nextRunAt) : '');
+    } else if (isWorkerApp(app.type)) {
+      endpoint.textContent = '沒有網址（背景工作）。換版方式：'
+        + (app.spec.rollout === 'stop_first' ? '先停舊的、再起新的' : '先起新的、再停舊的');
     } else if (app.endpoint) {
       const link = el('a', 'mono text-break', app.endpoint);
       link.href = app.endpoint;
@@ -126,6 +129,7 @@ async function main() {
     liveRevision: app.liveRevision ? app.liveRevision.number : null,
     onSettled: refresh,
     isJob: job,
+    isWorker: isWorkerApp(app.type),
   });
   if (job) {
     runs = mountRuns(q('[data-runs]'), {

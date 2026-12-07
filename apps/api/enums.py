@@ -59,17 +59,22 @@ class ApplicationType(StrEnum):
 
     - 服務（api / mcp / agent）：常駐、聽 port，平台給網址。`mcp` 多一道 MCP 檢查。
     - 排程工作（cronjob）：跑完就結束，照 `spec.job.schedule` 或手動觸發。
-    Worker 是下一階段。
+    - 背景工作（worker）：常駐、不聽 port、沒有網址；連續跑 10 秒沒當掉就算啟動成功。
     """
 
     API = "api"
     MCP = "mcp"
     AGENT = "agent"
     CRONJOB = "cronjob"
+    WORKER = "worker"
 
     @property
     def is_job(self) -> bool:
         return self is self.CRONJOB
+
+    @property
+    def is_worker(self) -> bool:
+        return self is self.WORKER
 
 
 class JobRunStatus(StrEnum):
