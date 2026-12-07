@@ -16,12 +16,14 @@ limactl stop zentra-k3s                                            # 關機
 | `manifests/00-namespace.yaml` | `zentra-agents`，Pod Security `restricted`（擋 root、特權、提權） |
 | `manifests/10-rbac.yaml` | worker 的身分，權限只到 `zentra-agents` |
 | `manifests/20-network.yaml` | 全部拒絕，只准連出到 `192.168.5.2:8001`（app 的容器入口，只有 `/internal/*`） |
-| `manifests/30-apps.yaml` | Application 的 `zentra-apps`：Pod Security `restricted`、預設全擋、只准入口連進來、worker 的權限（含 MCP 檢查用的 `pods/proxy`、`pods/status`；`specs/application.md`） |
+| `manifests/30-apps.yaml` | Application 的 `zentra-apps`（`default` 專案）：Pod Security `restricted`、預設全擋、只准入口連進來、worker 的權限 ClusterRole `zentra-app-manager`（含 MCP 檢查用的 `pods/proxy`、`pods/status`；只用 RoleBinding 綁，每個專案的 namespace 各一份；`specs/application.md`） |
+| `manifests/35-projects.yaml` | 專案：worker 能建 `zentra-apps-*` namespace 並綁 `zentra-app-manager`；兩條准入規則（ValidatingAdmissionPolicy）把它收窄成只能碰 `zentra-apps-*`、一定帶 `restricted`、只能綁給自己（`specs/application.md`〈Project〉） |
 | `manifests/40-ingress.yaml` | Application 的入口：Traefik（hostNetwork，聽 VM 的 `:18080`，轉到主機 `127.0.0.1:18080`） |
 | `kubeconfig.worker` | `up.sh` 產生，gitignore；worker 用它連 k3s |
 
 Application 不看 `SANDBOX_DRIVER`：Agent 跑 Docker 模式時，Application 照樣部署到這台 k3s，只要 worker 拿得到 kubeconfig ——
 `.env` 設 `ZENTRA_KUBECONFIG_FILE=deploy/k3s/kubeconfig.worker`。舊的 VM 第一次跑新版 `up.sh` 會重開一次（加入 `18080` 轉出）。
+加入專案之前建的叢集：重跑 `up.sh`（會刪掉 `zentra-apps` 裡舊的 Role / RoleBinding `zentra-worker`，換成 `zentra-app-manager`）。
 
 ## 網路
 

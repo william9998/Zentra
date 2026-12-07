@@ -209,8 +209,9 @@ async def application_view(conn: asyncpg.Connection, app: Application) -> Applic
         "WHERE application_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1", app.id)
     latest_views = await deployment_views(conn, app, [ApplicationDeployment.from_row(rec)]) if rec else []
     latest = latest_views[0] if latest_views else None
+    project = await conn.fetchval("SELECT name FROM projects WHERE id = $1", app.project_id)
     return ApplicationResponse(
-        application_id=str(app.id), name=app.name, type=app.type, description=app.description,
+        application_id=str(app.id), name=app.name, project=project, type=app.type, description=app.description,
         spec=app.spec,
         endpoint=endpoint_url(app.name, live.spec) if live is not None else None,
         live_revision=revision_view(live) if live is not None else None,
@@ -280,12 +281,17 @@ def _cursor_clause(cursor: str | None, args: list[Any]) -> str:
 
 async def list_applications(
     conn: asyncpg.Connection, *, limit: int, cursor: str | None, only: list[str] | None = None,
+    projects: list[str] | None = None,
 ) -> tuple[list[Application], str | None]:
+    """`only`：只列這些名稱；`projects`：只列這些專案裡的。兩個都給就要同時符合。"""
     args: list[Any] = []
     where = "TRUE"
     if only is not None:
         args.append(only)
         where += f" AND name = ANY(${len(args)}::text[])"
+    if projects is not None:
+        args.append(projects)
+        where += f" AND project_id IN (SELECT id FROM projects WHERE name = ANY(${len(args)}::text[]))"
     where += _cursor_clause(cursor, args)
     recs = await conn.fetch(
         f"SELECT {Application.returning()} FROM applications WHERE {where} "
@@ -340,12 +346,20 @@ def _not_deleting(app: Application) -> None:
 
 
 async def create_application(conn: asyncpg.Connection, body: CreateApplicationRequest) -> Application:
+    from apps.api.services import projects
+
     spec = check_spec(body.spec, body.type.value)
     try:
+        project = await projects.load(conn, body.project)
+    except ZentraError:
+        raise ZentraError(ErrorCode.VALIDATION_ERROR, f"there is no project named {body.project!r}", 422,
+                          details={"field": "project"}) from None
+    await projects.check_application_slot(conn, project)
+    try:
         rec = await conn.fetchrow(
-            f"INSERT INTO applications (id, name, type, description, spec) VALUES ($1, $2, $3, $4, $5) "
-            f"RETURNING {Application.returning()}",
-            uuid7(), body.name, body.type.value, body.description, spec)
+            f"INSERT INTO applications (id, name, type, description, spec, project_id) "
+            f"VALUES ($1, $2, $3, $4, $5, $6) RETURNING {Application.returning()}",
+            uuid7(), body.name, body.type.value, body.description, spec, project.id)
     except asyncpg.UniqueViolationError:
         raise ZentraError(ErrorCode.VALIDATION_ERROR, f"an application named {body.name!r} already exists",
                           422, details={"field": "name"}) from None
@@ -454,6 +468,9 @@ async def _insert_deployment(
     conn: asyncpg.Connection, app: Application, revision: ApplicationRevision, *,
     idempotency_key: str | None, hashed: str, actor: str, requested_image: str | None,
 ) -> ApplicationDeployment:
+    from apps.api.services import projects
+
+    await projects.check_deploy(conn, app, revision.spec)  # 專案上限：會超過就不登記
     rec = await conn.fetchrow(
         "INSERT INTO application_deployments "
         "(id, application_id, revision_id, status, idempotency_key, request_hash, actor, requested_image) "

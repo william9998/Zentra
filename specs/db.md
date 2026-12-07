@@ -41,18 +41,19 @@ docker compose exec -T app python -m apps.api.migrations
 | `egress_calls` | 一次外部 HTTP 或寄信（含被擋） | `kind` ∈ HTTP / EMAIL；`path` 不含 query；索引 `(agent_id, created_at DESC)`、`(run_id)` 給上限計數 |
 | `agent_llm_credentials` | Agent 的 LLM 金鑰 | Fernet `ciphertext` + `last_four` + `base_url` + `default_model` |
 | `agent_api_keys` | 下游 REST key | `key_hash`（SHA-256，唯一）+ `key_prefix`；`revoked_at` 軟撤銷 |
-| `mcp_keys` / `mcp_key_agents` | MCP key / 勾選 | 同上存雜湊；勾選 `(mcp_key_id, agent_id)`，改勾選 = 同交易刪光再插入；`manage_applications` 開了才有管理 Application 的工具 |
+| `mcp_keys` / `mcp_key_agents` | MCP key / 勾選 | 同上存雜湊；勾選 `(mcp_key_id, agent_id)`，改勾選 = 同交易刪光再插入；`manage_applications` 開了才有管理 Application 的工具；`application_projects` 名稱陣列，`NULL` = 全部專案 |
 | `agent_containers` | 常駐容器 | `status` ∈ STARTING / READY / UNHEALTHY / STOPPED / FAILED；`inflight_runs`；`restart_window_started_at` + `restarts_in_window`（FAILED 且 ≥ 3 = 已放棄）；`last_died_at` / `last_death_reason`。k3s 模式一列 = 一組容器（0 到 `K3S_MAX_REPLICAS` 個 Pod，KEDA 決定），`container_id` 是那組的名字，`inflight_runs` 不用來擋容量 |
 | `agent_settings` | 設定 | `config jsonb`，明文 |
 | `agent_secrets` | 機密 | `(agent_id, name)`，Fernet |
 | `agent_egress_rules` | 白名單 | UNIQUE `(agent_id, host)`；`auth_secret_name` / `auth_header` 成對 |
 | `agent_email_sender` | 寄件者 | port ∈ 25 / 465 / 587；收件人 1–10；沒有密碼欄位 |
-| `applications` | Application（`specs/application.md`） | `name` 唯一、DNS label（≤ 30）；`type` ∈ api / mcp / agent / cronjob / worker；`spec` = 下一次部署用的設定；`live_revision_id` 線上版本；`deleting_at` 非 NULL = 刪除中；`schedule_paused_at` 非 NULL = 排程暫停（排程工作） |
+| `projects` | 專案（`specs/application.md`〈Project〉） | `name` 唯一；`namespace` 唯一，`NULL` = 用 `APPS_NAMESPACE`（只有 `default`，id 固定 `00000000-0000-7000-8000-000000000001`）；`cpu_millis` / `memory_mib` / `max_applications` 上限，`NULL` = 不限 |
+| `applications` | Application（`specs/application.md`） | `name` 唯一（全平台，不分專案）、DNS label（≤ 30）；`project_id` 必填，建立後不改；`type` ∈ api / mcp / agent / cronjob / worker；`spec` = 下一次部署用的設定；`live_revision_id` 線上版本；`deleting_at` 非 NULL = 刪除中；`schedule_paused_at` 非 NULL = 排程暫停（排程工作） |
 | `application_revisions` | image digest + spec 的不可變組合 | `number` 每個 Application 從 1 起；UNIQUE `(application_id, image_digest, spec_hash)` 同組合重用；`platforms` image 支援的平台 |
 | `application_deployments` | 一次部署 | `status` ∈ PENDING / IN_PROGRESS / SUCCEEDED / FAILED / SUPERSEDED；同 Application 同時最多一筆 IN_PROGRESS（worker 保證）；partial unique `(application_id, idempotency_key)`；`request_hash` 判斷同 key 是否同內容；`requested_image` 呼叫端原本送的（可能是 tag）；`mcp_check` MCP 檢查通過的摘要（`type = mcp`，其他是 NULL） |
 | `registry_credentials` | 一個 registry 主機的唯讀憑證 | `host` 唯一（`docker.io` 已正規化）；`ciphertext` 用 `ZENTRA_APPS_SECRET_KEY`（不是 `ZENTRA_SECRET_KEY`）加密；`last_four` 給畫面 |
 | `application_runs` | 排程工作的一次執行 | `status` ∈ PENDING / RUNNING / SUCCEEDED / FAILED；`trigger` ∈ SCHEDULE / MANUAL / RERUN；`job_name`（k3s Job）唯一；`log_tail` 最後 64 KB；每 Application 留 100 筆；跟著 Application `CASCADE` |
-| `access_tokens` | 限定權限的 token（`specs/api.md`〈認證〉） | 只存 SHA-256（`token_hash` 唯一）；`role` ∈ read / deploy / admin；`applications` 是名稱陣列，`NULL` = 全部，admin 必須 `NULL`（CHECK）；撤銷是軟的 |
+| `access_tokens` | 限定權限的 token（`specs/api.md`〈認證〉） | 只存 SHA-256（`token_hash` 唯一）；`role` ∈ read / deploy / admin；`applications` / `projects` 是名稱陣列，`NULL` = 全部，兩個最多一個有值、admin 都必須 `NULL`（CHECK）；撤銷是軟的 |
 | `audit_events` | 操作紀錄（`specs/api.md`〈操作紀錄〉） | `source` ∈ rest / mcp；`outcome` ∈ OK / DENIED / FAILED；token、MCP key 刪掉時 `SET NULL`；留 90 天，app 寫入時順手刪更舊的 |
 | `application_delete_requests` | AI（MCP）申請刪除 Application | `status` ∈ PENDING / APPROVED / REJECTED / EXPIRED；一個 Application 同時只有一筆 PENDING（部分唯一索引）；`expires_at` = 建立 + 24 小時，過期的 PENDING 在讀寫時收成 EXPIRED；跟著 Application `CASCADE` |
 | `application_secrets` | Application 的機密 | PK `(application_id, name)`，跟著 Application `CASCADE`；`ciphertext` 用 `ZENTRA_APPS_SECRET_KEY` 加密；spec 只存名稱 |
@@ -66,6 +67,7 @@ Fernet 密文（`agent_secrets`、`agent_llm_credentials`）用 `ZENTRA_SECRET_K
 | 所有 `agent_*.agent_id`、`egress_calls.agent_id`、`mcp_key_agents.*` | CASCADE |
 | `application_revisions` / `application_deployments` 的 `application_id`、`application_deployments.revision_id` | CASCADE |
 | `applications.live_revision_id`、`application_deployments.previous_revision_id` | SET NULL |
+| `applications.project_id` | NO ACTION（專案要先清空才能刪） |
 | `runs.agent_id`、`runs.agent_version_id`、`agent_containers.agent_version_id` | NO ACTION |
 | `runs.api_key_id` / `mcp_key_id` / `container_id`、`egress_calls.rule_id` | SET NULL |
 | `run_events` / `llm_calls` / `egress_calls` 的 `run_id` | CASCADE |

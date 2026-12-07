@@ -40,10 +40,10 @@
 |---|---|
 | `read` | Application 的讀取：清單、單一、狀態、log、部署 / 版本 / 執行紀錄、機密名稱（沒有值）、`GET /v1/deployments/{id}` |
 | `deploy` | `read` 全部，加上部署、回滾、手動執行 / 重跑、暫停 / 恢復排程、改 spec（`PATCH`） |
-| `admin` | 全部，等於管理者 token：建立 / 刪除 Application、機密的值、registry 憑證、刪除申請、Agent、MCP key、發 token、操作紀錄 |
+| `admin` | 全部，等於管理者 token：建立 / 刪除 Application、機密的值、registry 憑證、刪除申請、專案、Agent、MCP key、發 token、操作紀錄 |
 
 - **沒列在 `_ROUTES` 的路由只有 admin 能用**：新加的路由預設受保護，不必每條記得加檢查。
-- token 可以限定 Application（`applications`，名稱）：其他 Application 一律 `403`（UUID 也一樣，訊息只回呼叫端送的字），清單只列得到那幾個。admin 不能限定。
+- token 可以限定 Application（`applications`，名稱）**或**專案（`projects`，名稱；含之後在那些專案新建的 Application），二選一：其他 Application 一律 `403`（UUID 也一樣，訊息只回呼叫端送的字），清單只列得到那些。admin 不能限定。專案見 `specs/application.md`〈Project〉。
 - 已知限制：`deploy` 能改 spec，所以能改 `egress`（開對外連線）和引用**已存在的**機密名稱；讀不到、也設不了機密的值。
 - 沒帶或錯、token 已撤銷 / 已過期 → `401 UNAUTHENTICATED`（Console 收到就導到 `/console/login`）；權限不夠 → `403 PERMISSION_DENIED`，`details.role`。
 - **沒設管理者 token = `/v1` 全開**（`anonymous`，啟動時 log 警告）；主機對外可連、或 CI 要從別台呼叫時一定要設。帶了 `zt_…` 照樣依它的權限檢查。
@@ -198,15 +198,16 @@ Query：`agent_id` · `api_key_id` · `status` · `trigger` · `created_after` �
 
 | Method | Path | 回應 |
 |---|---|---|
-| `POST` | `/v1/mcp-keys`，`{name, agent_ids, manage_applications?}` | `201`，明文 `key` 只出現這次；不存在的 Agent → `404`。`manage_applications` 預設 `false` |
+| `POST` | `/v1/mcp-keys`，`{name, agent_ids, manage_applications?, application_projects?}` | `201`，明文 `key` 只出現這次；不存在的 Agent → `404`。`manage_applications` 預設 `false`；`application_projects` 限定管理工具只碰那些專案（省略 = 全部；不存在的專案 `422`） |
 | `GET` | `/v1/mcp-keys` | `200`，`{endpoint, items}`，含已撤銷 |
 | `PUT` | `/v1/mcp-keys/{key_id}/agents`，`{agent_ids}` | `200`，整份取代；已撤銷 → `409` |
-| `PUT` | `/v1/mcp-keys/{key_id}/permissions`，`{manage_applications}` | `200`；已撤銷 → `409`。開了這把 key 多出管理 Application 的工具（`specs/mcp.md`〈管理 Application〉） |
+| `PUT` | `/v1/mcp-keys/{key_id}/permissions`，`{manage_applications, application_projects?}` | `200`；已撤銷 → `409`。兩個欄位整份取代（省略 `application_projects` = 全部專案）。開了這把 key 多出管理 Application 的工具（`specs/mcp.md`〈管理 Application〉） |
 | `DELETE` | `/v1/mcp-keys/{key_id}` | `200`，帶 `revoked_at` |
 
 ```json
 { "key_id": "…", "name": "…", "key": "zmcp_live_…", "key_prefix": "zmcp_live_a1b2",
-  "agent_ids": ["…"], "manage_applications": false, "created_at": "…", "last_used_at": null, "revoked_at": null }
+  "agent_ids": ["…"], "manage_applications": false, "application_projects": null,
+  "created_at": "…", "last_used_at": null, "revoked_at": null }
 ```
 
 ## Token
@@ -215,12 +216,12 @@ Query：`agent_id` · `api_key_id` · `status` · `trigger` · `created_after` �
 
 | Method | Path | 回應 |
 |---|---|---|
-| `POST` | `/v1/access-tokens`，`{name, role, applications?, expires_in_days?}` | `201`，明文 `token` 只出現這次。`applications` 必須都存在（`422`，`details.missing`），admin 不能帶；`expires_in_days` 1–3650，省略 = 不過期 |
+| `POST` | `/v1/access-tokens`，`{name, role, applications?, projects?, expires_in_days?}` | `201`，明文 `token` 只出現這次。`applications` / `projects` 必須都存在（`422`，`details.missing`），兩個不能一起給，admin 都不能帶；`expires_in_days` 1–3650，省略 = 不過期 |
 | `GET` | `/v1/access-tokens` | `200`，`{items}`，含已撤銷、已過期 |
 | `DELETE` | `/v1/access-tokens/{token_id}` | `200`，立即失效，重複撤銷冪等 |
 
 ```json
-{ "token_id": "…", "name": "GitHub Actions: my-api", "role": "deploy", "applications": ["my-api"],
+{ "token_id": "…", "name": "GitHub Actions: my-api", "role": "deploy", "applications": ["my-api"], "projects": null,
   "token": "zt_…", "token_prefix": "zt_AbC123", "state": "active", "created_by": "console",
   "created_at": "…", "expires_at": null, "last_used_at": null, "revoked_at": null }
 ```

@@ -95,6 +95,9 @@ _ROUTES: tuple[tuple[str, re.Pattern[str], AccessTokenRole, str], ...] = tuple(
         ("POST", r"/v1/application-delete-requests/[^/]+/reject", ADMIN, "application.delete_request.reject"),
         ("POST", r"/v1/access-tokens", ADMIN, "access_token.create"),
         ("DELETE", r"/v1/access-tokens/[^/]+", ADMIN, "access_token.revoke"),
+        ("POST", r"/v1/projects", ADMIN, "project.create"),
+        ("PATCH", r"/v1/projects/[^/]+", ADMIN, "project.update"),
+        ("DELETE", r"/v1/projects/[^/]+", ADMIN, "project.delete"),
         ("POST", r"/v1/session", ADMIN, "console.sign_in"),
         ("DELETE", r"/v1/session", ADMIN, "console.sign_out"),
     )
@@ -168,6 +171,8 @@ class Principal:
     #: 只能碰這幾個 Application；None = 全部。
     applications: frozenset[str] | None = None
     access_token_id: uuid.UUID | None = None
+    #: 只能碰這幾個專案裡的 Application；None = 全部。
+    projects: frozenset[str] | None = None
 
 
 def principal_of(request) -> Principal | None:
@@ -184,6 +189,12 @@ def allowed_applications(request) -> list[str] | None:
     """這個請求只能看到哪幾個 Application；None = 不限。"""
     principal = principal_of(request)
     return sorted(principal.applications) if principal and principal.applications is not None else None
+
+
+def allowed_projects(request) -> list[str] | None:
+    """這個請求只能看到哪幾個專案裡的 Application；None = 不限。"""
+    principal = principal_of(request)
+    return sorted(principal.projects) if principal and principal.projects is not None else None
 
 
 def _error_body(code: str, message: str, details: dict | None = None) -> bytes:
@@ -296,7 +307,8 @@ class AdminAuthMiddleware:
                 await access_tokens.touch(conn, row)
             return Principal(
                 actor=f"token:{row.name}", role=AccessTokenRole(row.role), access_token_id=row.id,
-                applications=frozenset(row.applications) if row.applications is not None else None), "", None
+                applications=frozenset(row.applications) if row.applications is not None else None,
+                projects=frozenset(row.projects) if row.projects is not None else None), "", None
         if not self.admin_token:
             return Principal("anonymous", ADMIN), "", None
         if presented and hmac.compare_digest(presented.encode(), self.admin_token.encode()):
@@ -317,32 +329,38 @@ class AdminAuthMiddleware:
                     f"{'read' if principal.role is READ else 'read and deploy'} applications"), app_name
         if principal.role.rank < route.level.rank:
             return "this token can only read; this action needs a deploy token", app_name
-        if principal.applications is None or (route.app_ref is None and route.deployment_id is None):
+        unscoped = principal.applications is None and principal.projects is None
+        if unscoped or (route.app_ref is None and route.deployment_id is None):
             return None, app_name
-        app_name = await self._application_name(route)
-        if app_name in principal.applications:
+        app_name, project = await self._application_of(route)
+        if principal.applications is not None and app_name in principal.applications:
+            return None, app_name
+        if principal.projects is not None and project is not None and project in principal.projects:
             return None, app_name
         # 只回呼叫端自己送來的字（UUID 就回 UUID），不透露它對應到哪個 Application。
         return f"this token cannot access {route.app_ref or route.deployment_id}", app_name or route.app_ref
 
     @staticmethod
-    async def _application_name(route: Route) -> str | None:
-        """`{app}` 可以是名稱或 UUID；部署 id 要查是哪個 Application 的。"""
+    async def _application_of(route: Route) -> tuple[str | None, str | None]:
+        """(Application 名稱, 專案名稱)。`{app}` 可以是名稱或 UUID；部署 id 要查是哪個 Application 的。
+        找不到時名稱照呼叫端送的（不存在的名稱還是能比對 Application 名單），專案是 None。"""
+        select = "SELECT a.name, p.name AS project FROM applications a JOIN projects p ON p.id = a.project_id "
         async with db.connection() as conn:
             if route.deployment_id is not None:
                 try:
                     dep = uuid.UUID(route.deployment_id)
                 except ValueError:
-                    return None
-                return await conn.fetchval(
-                    "SELECT a.name FROM application_deployments d JOIN applications a ON a.id = d.application_id "
-                    "WHERE d.id = $1", dep)
+                    return None, None
+                rec = await conn.fetchrow(
+                    select + "JOIN application_deployments d ON d.application_id = a.id WHERE d.id = $1", dep)
+                return (rec["name"], rec["project"]) if rec else (None, None)
             ref = route.app_ref or ""
             try:
-                app_id = uuid.UUID(ref)
+                rec = await conn.fetchrow(select + "WHERE a.id = $1", uuid.UUID(ref))
             except ValueError:
-                return ref
-            return await conn.fetchval("SELECT name FROM applications WHERE id = $1", app_id)
+                rec = await conn.fetchrow(select + "WHERE a.name = $1", ref)
+                return ref, rec["project"] if rec else None
+            return (rec["name"], rec["project"]) if rec else (None, None)
 
     async def _run_audited(self, scope, receive, send, route: Route, principal: Principal, *,
                            app_name: str | None) -> None:

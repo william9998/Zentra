@@ -52,33 +52,44 @@ def state(row: AccessToken, now: datetime | None = None) -> str:
     return "active"
 
 
+async def _existing(conn: asyncpg.Connection, table: str, field: str, wanted: list[str] | None) -> list[str] | None:
+    """名稱都要存在（打錯字當場發現），回傳排序過的。"""
+    if not wanted:
+        return None
+    names = sorted(set(wanted))
+    found = await conn.fetch(f"SELECT name FROM {table} WHERE name = ANY($1::text[])", names)
+    missing = sorted(set(names) - {rec["name"] for rec in found})
+    if missing:
+        what = "application" if table == "applications" else "project"
+        raise ZentraError(ErrorCode.VALIDATION_ERROR, f"no such {what}: {', '.join(missing)}", 422,
+                          details={"field": field, "missing": missing})
+    return names
+
+
 async def issue(conn: asyncpg.Connection, *, name: str, role: AccessTokenRole, applications: list[str] | None,
-                expires_in_days: int | None, created_by: str) -> IssuedToken:
-    if role is AccessTokenRole.ADMIN and applications:
+                expires_in_days: int | None, created_by: str, projects: list[str] | None = None) -> IssuedToken:
+    if role is AccessTokenRole.ADMIN and (applications or projects):
         raise ZentraError(ErrorCode.VALIDATION_ERROR,
-                          "an admin token can do everything; it cannot be limited to applications",
-                          422, details={"field": "applications"})
-    names: list[str] | None = None
-    if applications:
-        names = sorted(set(applications))
-        found = await conn.fetch("SELECT name FROM applications WHERE name = ANY($1::text[])", names)
-        missing = sorted(set(names) - {rec["name"] for rec in found})
-        if missing:
-            raise ZentraError(ErrorCode.VALIDATION_ERROR,
-                              f"no such application: {', '.join(missing)}", 422,
-                              details={"field": "applications", "missing": missing})
+                          "an admin token can do everything; it cannot be limited to applications or projects",
+                          422, details={"field": "applications" if applications else "projects"})
+    if applications and projects:
+        raise ZentraError(ErrorCode.VALIDATION_ERROR,
+                          "limit a token to applications or to projects, not both", 422,
+                          details={"field": "projects"})
+    names = await _existing(conn, "applications", "applications", applications)
+    project_names = await _existing(conn, "projects", "projects", projects)
     now = datetime.now(UTC)
     expires_at = now + timedelta(days=expires_in_days) if expires_in_days else None
     plaintext = TOKEN_PREFIX + secrets.token_urlsafe(_SECRET_BYTES)
     rec = await conn.fetchrow(
         f"""
         INSERT INTO access_tokens (id, name, role, applications, token_hash, token_prefix,
-                                   created_by, created_at, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                   created_by, created_at, expires_at, projects)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING {AccessToken.returning()}
         """,
         uuid7(), name, role.value, names, hash_token(plaintext), plaintext[:len(TOKEN_PREFIX) + 6],
-        created_by[:64], now, expires_at,
+        created_by[:64], now, expires_at, project_names,
     )
     return IssuedToken(row=AccessToken.from_row(rec), plaintext=plaintext)
 

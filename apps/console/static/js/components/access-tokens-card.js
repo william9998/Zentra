@@ -1,12 +1,14 @@
 // access-tokens-card.js —— 限定權限的 token（specs/api.md〈認證〉）。
 //
 // - 權限三級：read（只看 Application）、deploy（再加部署、回滾、執行、改 spec）、admin（全部）。
-// - read / deploy 可以只勾幾個 Application；admin 不能限定。
+// - read / deploy 可以限定範圍：幾個專案（含之後在裡面新建的）或幾個 Application，二選一；admin 不能限定。
 // - 明文只出現一次（同 MCP key）：發完之後自己關掉那個區塊。撤銷立即生效，列表留著（灰掉）。
 //
 // 屬性名一律 `data-tok-*`，id 一律 `tok-*`。名稱、Application 名都來自 API，全部走 textContent。
 
-import { ApiError, createAccessToken, listAccessTokens, listApplications, revokeAccessToken } from '../api.js';
+import {
+  ApiError, createAccessToken, listAccessTokens, listApplications, listProjects, revokeAccessToken,
+} from '../api.js';
 import { createCopyButton, createErrorBox, el, formatDateTime } from '../dom.js';
 
 const ROLE_TEXT = {
@@ -40,10 +42,22 @@ const FRAME = `
         </select>
         <p class="field-hint" id="tok-role-hint"></p>
       </div>
-      <div class="field" role="group" aria-labelledby="tok-apps-label" data-tok-apps-field>
+      <div class="field" data-tok-scope-field>
+        <label for="tok-scope">範圍</label>
+        <select id="tok-scope">
+          <option value="all">全部 Application</option>
+          <option value="projects">只限幾個專案</option>
+          <option value="applications">只限幾個 Application</option>
+        </select>
+      </div>
+      <div class="field" role="group" aria-labelledby="tok-projects-label" data-tok-projects-field hidden>
+        <span id="tok-projects-label">只能碰這些專案裡的 Application</span>
+        <div data-tok-projects></div>
+        <p class="field-hint">包括之後在這些專案裡新建的。</p>
+      </div>
+      <div class="field" role="group" aria-labelledby="tok-apps-label" data-tok-apps-field hidden>
         <span id="tok-apps-label">只能碰這些 Application</span>
         <div data-tok-apps></div>
-        <p class="field-hint">都不勾 = 全部 Application（包括之後新建的）。</p>
       </div>
       <div class="field">
         <label for="tok-expiry">有效期限</label>
@@ -78,6 +92,10 @@ export function mount(root, props = {}) {
   const nameInput = root.querySelector('#tok-name');
   const roleSelect = root.querySelector('#tok-role');
   const roleHint = root.querySelector('#tok-role-hint');
+  const scopeField = root.querySelector('[data-tok-scope-field]');
+  const scopeSelect = root.querySelector('#tok-scope');
+  const projectsField = root.querySelector('[data-tok-projects-field]');
+  const projectsSlot = root.querySelector('[data-tok-projects]');
   const appsField = root.querySelector('[data-tok-apps-field]');
   const appsSlot = root.querySelector('[data-tok-apps]');
   const expirySelect = root.querySelector('#tok-expiry');
@@ -90,7 +108,9 @@ export function mount(root, props = {}) {
 
   let rows = [];
   let appNames = [];
+  let projectNames = [];
   const chosen = new Set();
+  const chosenProjects = new Set();
   let busy = false;
 
   const say = (message) => { live.textContent = message; };
@@ -105,26 +125,34 @@ export function mount(root, props = {}) {
     issueButton.disabled = busy || nameInput.value.trim().length === 0;
     issueButton.textContent = busy ? '產生中…' : '發一把新的 token';
     roleHint.textContent = ROLE_HINT[roleSelect.value];
-    appsField.hidden = roleSelect.value === 'admin';
+    const admin = roleSelect.value === 'admin';
+    scopeField.hidden = admin;
+    projectsField.hidden = admin || scopeSelect.value !== 'projects';
+    appsField.hidden = admin || scopeSelect.value !== 'applications';
   };
 
-  const renderApps = () => {
-    appsSlot.replaceChildren();
+  const checkboxes = (slot, names, picked, dataKey, emptyText) => {
+    slot.replaceChildren();
     const box = el('div', 'mcp-agent-pick');
-    if (appNames.length === 0) box.append(el('p', 'field-hint', '還沒有 Application。'));
-    appNames.forEach((name) => {
+    if (names.length === 0) box.append(el('p', 'field-hint', emptyText));
+    names.forEach((name) => {
       const label = el('label', 'mcp-agent-option');
       const input = document.createElement('input');
       input.type = 'checkbox';
-      input.checked = chosen.has(name);
-      input.dataset.tokApp = name;
+      input.checked = picked.has(name);
+      input.dataset[dataKey] = name;
       input.addEventListener('change', () => {
-        if (input.checked) chosen.add(name); else chosen.delete(name);
+        if (input.checked) picked.add(name); else picked.delete(name);
       });
       label.append(input, el('span', 'mono', name));
       box.append(label);
     });
-    appsSlot.append(box);
+    slot.append(box);
+  };
+
+  const renderApps = () => {
+    checkboxes(appsSlot, appNames, chosen, 'tokApp', '還沒有 Application。');
+    checkboxes(projectsSlot, projectNames, chosenProjects, 'tokProject', '還沒有專案。');
   };
 
   const showPlaintext = (issued) => {
@@ -175,7 +203,10 @@ export function mount(root, props = {}) {
     }
     head.append(actions);
     node.append(head);
-    const scope = row.role === 'admin' ? '全部' : (row.applications ? '只能碰：' + row.applications.join('、') : '全部 Application');
+    let scope = '全部 Application';
+    if (row.role === 'admin') scope = '全部';
+    else if (row.projects) scope = '只限專案：' + row.projects.join('、');
+    else if (row.applications) scope = '只能碰：' + row.applications.join('、');
     const expiry = row.expiresAt ? formatDateTime(row.expiresAt) + ' 到期' : '不過期';
     node.append(el('p', 'mcp-key-agents', scope + '｜' + expiry + '｜由 ' + row.createdBy + ' 在 '
       + formatDateTime(row.createdAt) + ' 發'));
@@ -186,7 +217,7 @@ export function mount(root, props = {}) {
     list.replaceChildren();
     if (rows.length === 0) {
       const empty = el('div', 'empty');
-      empty.append(el('p', 'empty-text', '還沒有 token。CI 部署建議發一把「可以部署」、只勾那一個 Application 的。'));
+      empty.append(el('p', 'empty-text', '還沒有 token。CI 部署建議發一把「可以部署」、只限那一個 Application 的。'));
       list.append(empty);
       return;
     }
@@ -217,10 +248,12 @@ export function mount(root, props = {}) {
     syncForm();
     try {
       const role = roleSelect.value;
+      const scope = role === 'admin' ? 'all' : scopeSelect.value;
       const issued = await createAccessToken({
         name: nameInput.value.trim(),
         role,
-        applications: role === 'admin' ? [] : appNames.filter((name) => chosen.has(name)),
+        applications: scope === 'applications' ? appNames.filter((name) => chosen.has(name)) : [],
+        projects: scope === 'projects' ? projectNames.filter((name) => chosenProjects.has(name)) : [],
         expiresInDays: expirySelect.value ? Number(expirySelect.value) : null,
       });
       rows = [issued, ...rows];
@@ -228,6 +261,7 @@ export function mount(root, props = {}) {
       showPlaintext(issued);
       nameInput.value = '';
       chosen.clear();
+      chosenProjects.clear();
       renderApps();
       say('已發出「' + issued.name + '」。');
       if (typeof props.onChange === 'function') props.onChange();
@@ -241,9 +275,10 @@ export function mount(root, props = {}) {
 
   const load = async () => {
     try {
-      const [tokens, apps] = await Promise.all([listAccessTokens(), listApplications()]);
+      const [tokens, apps, projects] = await Promise.all([listAccessTokens(), listApplications(), listProjects()]);
       rows = tokens;
       appNames = apps.map((app) => app.name).sort();
+      projectNames = projects.map((project) => project.name);
       renderApps();
       render();
     } catch (error) {
@@ -254,6 +289,7 @@ export function mount(root, props = {}) {
   form.addEventListener('submit', onSubmit);
   nameInput.addEventListener('input', syncForm);
   roleSelect.addEventListener('change', syncForm);
+  scopeSelect.addEventListener('change', syncForm);
   syncForm();
   load();
 

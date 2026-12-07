@@ -7,12 +7,13 @@
 // 2. **明文只出現一次**，同 api-keys-card：發完之後必須自己關掉那個區塊。
 // 3. **勾選立刻生效**（下一次 tools/list 就是新的）；撤銷是軟的，已撤銷的 key 灰掉、不能再改勾選。
 // 4. **管理 Application 是另一個開關**（specs/mcp.md〈管理 Application〉）：開了這把 key 多出部署、
-//    回滾等工具；刪除只能申請，要人在 Applications 頁同意。
+//    回滾等工具；刪除只能申請，要人在 Applications 頁同意。可以再限定只碰幾個專案（有兩個以上專案才顯示）。
 //
 // 屬性名一律 `data-mcp-*`，id 一律 `mcp-*`。Agent 名稱來自 API，全部走 textContent。
 
 import {
-  ApiError, issueMcpKey, listAgents, listMcpKeys, revokeMcpKey, setMcpKeyAgents, setMcpKeyPermissions,
+  ApiError, issueMcpKey, listAgents, listMcpKeys, listProjects, revokeMcpKey, setMcpKeyAgents,
+  setMcpKeyPermissions,
 } from '../api.js';
 import { createCopyButton, createErrorBox, el, formatDateTime } from '../dom.js';
 
@@ -45,6 +46,11 @@ const FRAME = `
           開了，AI 可以查狀態與 log、建立、改設定、部署、回滾、跑排程工作。刪除只能申請，要你在 Applications 頁按同意；機密的值讀不到也改不了。
           這把 key 就等於能動你的服務，只給信任的 AI。
         </p>
+      </div>
+      <div class="field" role="group" aria-labelledby="mcp-projects-label" data-mcp-projects-field hidden>
+        <span id="mcp-projects-label">只能管理這些專案的 Application</span>
+        <div data-mcp-projects></div>
+        <p class="field-hint">都不勾 = 全部專案。</p>
       </div>
       <div class="form-actions">
         <button type="submit" class="btn-primary" data-mcp-issue disabled>發一把新的 key</button>
@@ -97,6 +103,31 @@ function createAgentPicker(agents, initial, onChange, disabled = false) {
   return { node, selected: () => agents.map((a) => a.agentId).filter((id) => chosen.has(id)) };
 }
 
+/** 專案的 checkbox。都不勾 = 全部（回傳 null）。 */
+function createProjectPicker(names, initial) {
+  const chosen = new Set(initial || []);
+  const node = el('div', 'mcp-agent-pick');
+  names.forEach((name) => {
+    const label = el('label', 'mcp-agent-option');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = chosen.has(name);
+    box.dataset.mcpProject = name;
+    box.addEventListener('change', () => {
+      if (box.checked) chosen.add(name); else chosen.delete(name);
+    });
+    label.append(box, el('span', 'mono', name));
+    node.append(label);
+  });
+  return {
+    node,
+    selected: () => {
+      const picked = names.filter((name) => chosen.has(name));
+      return picked.length > 0 ? picked : null;
+    },
+  };
+}
+
 async function loadAllAgents() {
   const all = [];
   let cursor = null;
@@ -133,6 +164,11 @@ export function mount(root, props = {}) {
   let pending = null;
   let editingId = null;
   let issuePicker = null;
+  let projectNames = [];
+  let issueProjects = null;
+  const manageBox = root.querySelector('#mcp-manage');
+  const projectsField = root.querySelector('[data-mcp-projects-field]');
+  const projectsSlot = root.querySelector('[data-mcp-projects]');
 
   const say = (message) => { live.textContent = message; };
   const clearError = () => { errorSlot.hidden = true; errorSlot.replaceChildren(); };
@@ -154,6 +190,12 @@ export function mount(root, props = {}) {
     issueButton.disabled = busy || nameInput.value.trim().length === 0;
     issueButton.textContent = busy ? '產生中…' : '發一把新的 key';
     nameInput.disabled = busy;
+    projectsField.hidden = !manageBox.checked || projectNames.length < 2;
+  };
+
+  const renderIssueProjects = () => {
+    issueProjects = createProjectPicker(projectNames, []);
+    projectsSlot.replaceChildren(issueProjects.node);
   };
 
   const renderEndpoint = () => {
@@ -200,10 +242,13 @@ export function mount(root, props = {}) {
     rows = rows.map((item) => (item.keyId === updated.keyId ? updated : item));
   };
 
-  const saveAgents = async (row, picker) => {
+  const saveAgents = async (row, picker, projectPicker) => {
     clearError();
     try {
       replaceRow(await setMcpKeyAgents(row.keyId, picker.selected()));
+      if (projectPicker) {
+        replaceRow(await setMcpKeyPermissions(row.keyId, row.manageApplications, projectPicker.selected()));
+      }
       editingId = null;
       render();
       say('「' + row.name + '」的勾選已更新。');
@@ -220,7 +265,7 @@ export function mount(root, props = {}) {
     button.disabled = true;
     clearError();
     try {
-      replaceRow(await setMcpKeyPermissions(row.keyId, next));
+      replaceRow(await setMcpKeyPermissions(row.keyId, next, row.applicationProjects));
       render();
       say('「' + row.name + '」' + (next ? '可以' : '不能') + '管理 Application 了。');
     } catch (error) {
@@ -272,17 +317,24 @@ export function mount(root, props = {}) {
     if (editingId === row.keyId && !revoked) {
       const picker = createAgentPicker(agents, row.agentIds, null);
       node.append(picker.node);
+      let projectPicker = null;
+      if (row.manageApplications && projectNames.length > 1) {
+        node.append(el('p', 'field-hint', '只能管理這些專案的 Application（都不勾 = 全部專案）：'));
+        projectPicker = createProjectPicker(projectNames, row.applicationProjects);
+        node.append(projectPicker.node);
+      }
       const save = el('button', 'btn-primary btn-sm', '儲存勾選');
       save.type = 'button';
-      save.addEventListener('click', () => saveAgents(row, picker));
+      save.addEventListener('click', () => saveAgents(row, picker, projectPicker));
       node.append(save);
     } else {
       node.append(el('p', 'mcp-key-agents', row.agentIds.length === 0
         ? '沒有勾選任何 Agent'
         : '開放 ' + row.agentIds.length + ' 個 Agent：' + row.agentIds.map(nameOf).join('、')));
     }
+    const where = row.applicationProjects ? '，只限專案：' + row.applicationProjects.join('、') : '';
     node.append(el('p', 'mcp-key-agents', row.manageApplications
-      ? '可以管理 Application（部署、回滾…；刪除只能申請）'
+      ? '可以管理 Application（部署、回滾…；刪除只能申請）' + where
       : '不能管理 Application'));
     return node;
   };
@@ -326,10 +378,12 @@ export function mount(root, props = {}) {
     busy = true;
     syncForm();
     try {
-      const manage = root.querySelector('#mcp-manage');
-      const issued = await issueMcpKey(nameInput.value.trim(), issuePicker.selected(), manage.checked);
+      const manage = manageBox.checked;
+      const projects = manage && !projectsField.hidden ? issueProjects.selected() : null;
+      const issued = await issueMcpKey(nameInput.value.trim(), issuePicker.selected(), manage, projects);
       nameInput.value = '';
-      manage.checked = false;
+      manageBox.checked = false;
+      renderIssueProjects();
       busy = false;
       syncForm();
       rows = [issued].concat(rows);
@@ -352,18 +406,22 @@ export function mount(root, props = {}) {
   const onConfirmCancel = () => { pending = null; confirm.close(); };
 
   nameInput.addEventListener('input', onInput);
+  manageBox.addEventListener('change', onInput);
   form.addEventListener('submit', onSubmit);
   confirmOk.addEventListener('click', onConfirmOk);
   confirmCancel.addEventListener('click', onConfirmCancel);
 
   const load = async () => {
     try {
-      const [keys, allAgents] = await Promise.all([listMcpKeys(), loadAllAgents()]);
+      const [keys, allAgents, projects] = await Promise.all([listMcpKeys(), loadAllAgents(), listProjects()]);
       endpoint = keys.endpoint;
       rows = keys.items;
       agents = allAgents;
+      projectNames = projects.map((project) => project.name);
       renderEndpoint();
       renderIssuePicker();
+      renderIssueProjects();
+      syncForm();
       render();
     } catch (error) {
       guard(error, '無法讀取 MCP 設定。重新整理頁面再試一次。');
@@ -376,6 +434,7 @@ export function mount(root, props = {}) {
   return {
     destroy() {
       nameInput.removeEventListener('input', onInput);
+      manageBox.removeEventListener('change', onInput);
       form.removeEventListener('submit', onSubmit);
       confirmOk.removeEventListener('click', onConfirmOk);
       confirmCancel.removeEventListener('click', onConfirmCancel);

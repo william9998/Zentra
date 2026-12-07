@@ -23,6 +23,7 @@ router = APIRouter(prefix="/v1/access-tokens", tags=["access-tokens"])
 def _view(row: AccessToken) -> AccessTokenResponse:
     return AccessTokenResponse(
         token_id=str(row.id), name=row.name, role=AccessTokenRole(row.role), applications=row.applications,
+        projects=row.projects,
         token_prefix=row.token_prefix, state=access_tokens.state(row), created_by=row.created_by,
         created_at=row.created_at, expires_at=row.expires_at, last_used_at=row.last_used_at,
         revoked_at=row.revoked_at)
@@ -34,7 +35,7 @@ async def create_access_token(body: CreateAccessTokenRequest, request: Request) 
     async with db.transaction() as conn:
         issued = await access_tokens.issue(
             conn, name=body.name, role=body.role, applications=body.applications,
-            expires_in_days=body.expires_in_days, created_by=actor_of(request))
+            expires_in_days=body.expires_in_days, created_by=actor_of(request), projects=body.projects)
     return IssuedAccessTokenResponse(**_view(issued.row).model_dump(), token=issued.plaintext)
 
 

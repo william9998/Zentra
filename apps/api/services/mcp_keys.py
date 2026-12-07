@@ -74,18 +74,33 @@ async def _replace_agents(
         )
 
 
+async def _require_projects(conn: asyncpg.Connection, names: list[str] | None) -> list[str] | None:
+    """限定的專案都要存在；空清單 = 不限定（None）。"""
+    if not names:
+        return None
+    wanted = sorted(set(names))
+    found = {rec["name"] for rec in await conn.fetch("SELECT name FROM projects WHERE name = ANY($1::text[])", wanted)}
+    missing = sorted(set(wanted) - found)
+    if missing:
+        raise ZentraError(ErrorCode.VALIDATION_ERROR, f"no such project: {', '.join(missing)}", 422,
+                          details={"field": "application_projects", "missing": missing})
+    return wanted
+
+
 async def issue(conn: asyncpg.Connection, name: str, agent_ids: list[str], *,
-                manage_applications: bool = False) -> IssuedKey:
+                manage_applications: bool = False, application_projects: list[str] | None = None) -> IssuedKey:
     parsed = _parse_agent_ids(agent_ids)
     await _require_agents(conn, parsed)
+    projects = await _require_projects(conn, application_projects)
     plaintext = KEY_PREFIX + secrets.token_urlsafe(_SECRET_BYTES)
     rec = await conn.fetchrow(
         f"""
-        INSERT INTO mcp_keys (id, name, key_hash, key_prefix, created_at, manage_applications)
-        VALUES ($1, $2, $3, $4, $5, $6)
+        INSERT INTO mcp_keys (id, name, key_hash, key_prefix, created_at, manage_applications, application_projects)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         RETURNING {McpKey.returning()}
         """,
         uuid7(), name, hash_key(plaintext), _display_prefix(plaintext), datetime.now(UTC), manage_applications,
+        projects,
     )
     row = McpKey.from_row(rec)
     await _replace_agents(conn, row.id, parsed)
@@ -144,14 +159,16 @@ async def set_agents(conn: asyncpg.Connection, row: McpKey, agent_ids: list[str]
     await _replace_agents(conn, row.id, parsed)
 
 
-async def set_permissions(conn: asyncpg.Connection, row: McpKey, *, manage_applications: bool) -> McpKey:
+async def set_permissions(conn: asyncpg.Connection, row: McpKey, *, manage_applications: bool,
+                          application_projects: list[str] | None = None) -> McpKey:
     """開關「管理 Application」。下一次 `tools/list` 就生效。"""
     if row.revoked_at is not None:
         raise ZentraError(
             ErrorCode.VERSION_CONFLICT, "this MCP key is revoked; its permissions can no longer change", 409)
     rec = await conn.fetchrow(
-        f"UPDATE mcp_keys SET manage_applications = $2 WHERE id = $1 RETURNING {McpKey.returning()}",
-        row.id, manage_applications)
+        "UPDATE mcp_keys SET manage_applications = $2, application_projects = $3 WHERE id = $1 "
+        f"RETURNING {McpKey.returning()}",
+        row.id, manage_applications, await _require_projects(conn, application_projects))
     return McpKey.from_row(rec)
 
 

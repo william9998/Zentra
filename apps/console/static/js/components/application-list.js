@@ -1,15 +1,23 @@
 // application-list.js —— Application 清單與建立表單（specs/application.md）。
 //
 // 建立只登記名稱與基本設定，不會部署：部署在詳細頁（或 CI）帶 image 才發生。
+// 專案（specs/application.md〈Project〉）：只有一個專案（default）時不顯示篩選與選擇，畫面和以前一樣。
+// 專案清單只有 admin 讀得到；讀不到就當作只有 default。
 // 所有使用者字串一律 textContent。
 
-import { ApiError, createApplication, isJobApp, isWorkerApp, listApplications } from '../api.js';
+import { ApiError, createApplication, isJobApp, isWorkerApp, listApplications, listProjects } from '../api.js';
 import { createErrorBox, el } from '../dom.js';
 import { statusNode } from './app-common.js';
 
 const FRAME = `
   <section class="card">
-    <div class="card-header"><h2 class="card-title">所有 Application</h2></div>
+    <div class="card-header">
+      <h2 class="card-title">所有 Application</h2>
+      <div class="field field--inline" data-project-filter-field hidden>
+        <label for="app-project-filter">專案</label>
+        <select id="app-project-filter"><option value="">全部專案</option></select>
+      </div>
+    </div>
     <div data-app-error hidden></div>
     <div class="data-list" data-app-list></div>
   </section>
@@ -18,6 +26,11 @@ const FRAME = `
     <p class="field-hint">先建立、再部署。建立後到詳細頁貼上 image（或讓 CI 呼叫部署 API）才會真的上線。</p>
     <form class="dialog-form" data-app-form novalidate>
       <div class="form-grid">
+        <div class="field" data-project-field hidden>
+          <label for="app-project">專案</label>
+          <select id="app-project" aria-describedby="app-project-hint"></select>
+          <p class="field-hint" id="app-project-hint">算進這個專案的上限。建立後不能換專案。</p>
+        </div>
         <div class="field">
           <label for="app-name">名稱</label>
           <input type="text" id="app-name" autocomplete="off" spellcheck="false" placeholder="hello-api"
@@ -99,8 +112,13 @@ export function mount(root) {
   const formError = root.querySelector('[data-app-form-error]');
   const submit = root.querySelector('[data-app-submit]');
   const nameInput = root.querySelector('#app-name');
+  const filterField = root.querySelector('[data-project-filter-field]');
+  const filterSelect = root.querySelector('#app-project-filter');
+  const projectField = root.querySelector('[data-project-field]');
+  const projectSelect = root.querySelector('#app-project');
   let loaded = false;
   let rows = [];
+  let projects = [];
 
   const render = () => {
     list.replaceChildren();
@@ -110,20 +128,25 @@ export function mount(root) {
       list.appendChild(skeleton);
       return;
     }
-    if (rows.length === 0) {
-      list.appendChild(el('p', 'empty-text', '還沒有 Application。用下面的表單建立第一個。'));
+    const filter = filterSelect.value;
+    const shown = filter ? rows.filter((app) => app.project === filter) : rows;
+    if (shown.length === 0) {
+      list.appendChild(el('p', 'empty-text', rows.length === 0 ? '還沒有 Application。用下面的表單建立第一個。'
+        : '這個專案還沒有 Application。'));
       return;
     }
     const header = el('div', 'data-row data-row--header data-row--apps');
     for (const text of ['名稱', '最近一次部署', '線上版本', '網址 / 排程']) header.appendChild(el('span', null, text));
     list.appendChild(header);
-    for (const app of rows) {
+    const many = projects.length > 1;
+    for (const app of shown) {
       const row = el('div', 'data-row data-row--apps');
       const name = el('div', 'list-identity');
       const link = el('a', 'list-title', app.name);
       link.href = '/console/applications/' + encodeURIComponent(app.name);
       name.appendChild(link);
-      name.appendChild(el('span', 'text-secondary text-xs', app.deleting ? '刪除中…' : app.type));
+      const kind = app.deleting ? '刪除中…' : app.type;
+      name.appendChild(el('span', 'text-secondary text-xs', many ? kind + ' · ' + app.project : kind));
       row.appendChild(name);
       row.appendChild(app.latestDeployment ? statusNode(app.latestDeployment.status)
         : el('span', 'text-secondary', '還沒部署'));
@@ -147,9 +170,32 @@ export function mount(root) {
     }
   };
 
+  const fillProjects = () => {
+    const many = projects.length > 1;
+    filterField.hidden = !many;
+    projectField.hidden = !many;
+    const keep = filterSelect.value;
+    filterSelect.replaceChildren(new Option('全部專案', ''));
+    projectSelect.replaceChildren();
+    for (const project of projects) {
+      filterSelect.appendChild(new Option(project.name, project.name));
+      projectSelect.appendChild(new Option(project.name, project.name));
+    }
+    if (projects.some((project) => project.name === keep)) filterSelect.value = keep;
+  };
+
   const load = async () => {
     try {
-      rows = await listApplications();
+      const [apps, found] = await Promise.all([
+        listApplications(),
+        listProjects().catch((error) => {
+          if (error instanceof ApiError) return [];  // 不是 admin：看不到專案清單
+          throw error;
+        }),
+      ]);
+      rows = apps;
+      projects = found;
+      fillProjects();
       listError.hidden = true;
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
@@ -177,6 +223,7 @@ export function mount(root) {
         schedule: root.querySelector('#app-schedule').value.trim(),
         timezone: root.querySelector('#app-timezone').value.trim(),
         rollout: root.querySelector('#app-rollout').value,
+        project: projectField.hidden ? '' : projectSelect.value,
       });
       location.assign('/console/applications/' + encodeURIComponent(app.name));
     } catch (error) {
@@ -198,7 +245,9 @@ export function mount(root) {
     for (const field of root.querySelectorAll('[data-worker-field]')) field.hidden = !worker;
     for (const field of root.querySelectorAll('[data-service-field]')) field.hidden = job || worker;
   };
+  const onFilter = () => render();
   typeSelect.addEventListener('change', onType);
+  filterSelect.addEventListener('change', onFilter);
   form.addEventListener('submit', onSubmit);
   render();
   load();
@@ -207,6 +256,7 @@ export function mount(root) {
     destroy() {
       form.removeEventListener('submit', onSubmit);
       typeSelect.removeEventListener('change', onType);
+      filterSelect.removeEventListener('change', onFilter);
       root.replaceChildren();
     },
   };
