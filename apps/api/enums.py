@@ -58,7 +58,7 @@ class ApplicationType(StrEnum):
     """Application 做什麼（specs/application.md）。
 
     - 服務（api / mcp / agent）：常駐、聽 port，平台給網址。`mcp` 多一道 MCP 檢查。
-    - 排程工作（cronjob / etl）：跑完就結束，照 `spec.job.schedule` 或手動觸發；兩者運作相同，只是名稱。
+    - 排程工作（cronjob）：跑完就結束，照 `spec.job.schedule` 或手動觸發。
     Worker 是下一階段。
     """
 
@@ -66,11 +66,10 @@ class ApplicationType(StrEnum):
     MCP = "mcp"
     AGENT = "agent"
     CRONJOB = "cronjob"
-    ETL = "etl"
 
     @property
     def is_job(self) -> bool:
-        return self in {self.CRONJOB, self.ETL}
+        return self is self.CRONJOB
 
 
 class JobRunStatus(StrEnum):

@@ -802,7 +802,7 @@ SERVICE_ONLY_SPEC_FIELDS = ("port", "health_path", "mcp_path", "replicas", "expo
 
 
 class JobSpec(StrictRequest):
-    """排程工作（type = cronjob / etl）怎麼跑。服務類型不能設。"""
+    """排程工作（type = cronjob）怎麼跑。服務類型不能設。"""
 
     #: cron 寫法（5 欄，例 `0 2 * * *` = 每天 02:00）或 `@daily` 這類縮寫。null = 只能手動觸發。
     schedule: str | None = Field(default=None, max_length=100)
@@ -850,7 +850,7 @@ class JobSpec(StrictRequest):
 class ApplicationSpec(StrictRequest):
     """一個 Application 怎麼跑。存進 revision 後不再改變。
 
-    服務（api / mcp / agent）用 port、health_path、replicas、expose；排程工作（cronjob / etl）用 `job`。
+    服務（api / mcp / agent）用 port、health_path、replicas、expose；排程工作（cronjob）用 `job`。
     """
 
     #: 容器自己監聽的 port。容器不是 root，所以要 ≥ 1024。
@@ -870,7 +870,7 @@ class ApplicationSpec(StrictRequest):
     expose: Literal["public", "none"] = "public"
     #: 允許連出去的網段。空 = 什麼都連不到（含 DNS）。
     egress: list[EgressAllowRule] = Field(default_factory=list, max_length=20)
-    #: 排程工作的設定（type = cronjob / etl 才有，省略 = 全用預設）。
+    #: 排程工作的設定（type = cronjob 才有，省略 = 全用預設）。
     job: JobSpec | None = None
 
     @field_validator("env")
@@ -985,7 +985,7 @@ class ApplicationResponse(BaseModel):
     endpoint: str | None
     live_revision: ApplicationRevisionResponse | None
     latest_deployment: DeploymentResponse | None
-    #: 排程工作（cronjob / etl）的排程狀況；服務類型是 null。
+    #: 排程工作（cronjob）的排程狀況；服務類型是 null。
     schedule: "ApplicationScheduleResponse | None" = None
     #: 刪除已登記，平台正在收資源。
     deleting: bool

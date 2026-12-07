@@ -1,10 +1,10 @@
-# Application：自己開 port 的服務（API / MCP / Agent）與排程工作（CronJob / ETL）
+# Application：自己開 port 的服務（API / MCP / Agent）與排程工作（CronJob）
 
 Agent（`specs/agent.md`）是「平台收請求、容器來拿工作」。Application 相反：**容器自己聽一個 port**，平台把它部署到 k3s、給一個對外網址。
-排程工作（`cronjob` / `etl`）則是跑完就結束的程式：照排程或手動觸發，每次執行留紀錄（見〈排程工作〉）。
+排程工作（`cronjob`）則是跑完就結束的程式：照排程或手動觸發，每次執行留紀錄（見〈排程工作〉）。
 不需要 Zentra SDK，任何語言、任何框架都可以。只跑在 k3s（`deploy/k3s/README.md`），Docker 模式沒有 Application。
 
-範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· `examples/hello-etl/`（排程工作）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow + 任何 CI 都能用的 `zentra-deploy.sh`）。
+範例：`examples/hello-api/`（FastAPI）· `examples/hello-mcp/`（MCP 服務）· `examples/hello-cronjob/`（排程工作）· CI 自動部署：`examples/github-actions/`（GitHub Actions workflow + 任何 CI 都能用的 `zentra-deploy.sh`）。
 Console：`/console/applications`（清單、建立、私有 registry）· `/console/applications/{name}`（部署、紀錄與失敗原因、版本與回滾、執行狀況、log、機密、設定、刪除；排程工作另有執行紀錄、立刻跑、重跑、暫停排程）。
 
 程式：REST `apps/api/routers/applications.py` · 邏輯 `apps/api/services/applications.py` · 加密 `apps/api/services/apps_vault.py` · 部署任務 `apps/worker/tasks/applications.py` · k3s 資源 `apps/sandbox/drivers/k3s_apps.py`。
@@ -34,7 +34,7 @@ image 的 `ENTRYPOINT` / `CMD` 照用（和 Agent 不同）。部署時給 tag�
 名稱：小寫英數與 `-`，首字英文、尾字不能是 `-`，最長 30。名稱決定 k3s 資源名（`app-<name>`）與網址（`<name>.<APPS_DOMAIN>`），建立後不能改。
 類型：
 - 服務 `api` / `mcp` / `agent`：常駐、聽 port。`mcp` 每次部署多一道 MCP 檢查（見〈MCP 檢查〉）；`api` / `agent` 只是標示。
-- 排程工作 `cronjob` / `etl`：見〈排程工作〉。兩者運作完全相同，只是名稱讓人看得出用途。
+- 排程工作 `cronjob`：見〈排程工作〉。定時跑、只手動跑（不設排程）都是這個類型。原本另有 `etl`，和 `cronjob` 運作完全相同，已併入（migration 0018 把既有的 `etl` 改成 `cronjob`）。
 - 類型建立後不能改。Worker（常駐、不對外）是下一階段。
 
 ## spec
@@ -149,7 +149,7 @@ api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（�
 - 刪掉線上 Pod：新 Pod 約 12 秒後通過並接回流量（含啟動時間）。
 - 同 image、同設定重新部署一個早就存在的 `api` 類型 app：版本號不變（加了 `mcp_path` 欄位，舊 spec 的雜湊不受影響）。
 
-## 排程工作（`type = cronjob / etl`）
+## 排程工作（`type = cronjob`）
 
 跑完就結束的程式，例如每天凌晨清洗資料。容器照 image 的 `ENTRYPOINT` / `CMD` 跑，結束代碼 0 = 成功。不用開 port、不用健康檢查、沒有網址。安全基線、網路規則（連出預設全擋、照 `egress` 開）、機密都和服務一樣。
 
@@ -186,7 +186,7 @@ api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（�
 - `concurrency = forbid` 跳過的那次，k3s 不留任何紀錄，執行紀錄裡也看不到。
 - 失敗不會通知（告警是 roadmap P2）。
 
-實測（2026-12-07，`examples/hello-etl`）：
+實測（2026-12-07，`examples/hello-cronjob`，當時叫 hello-etl）：
 - 排程：每分鐘的排程準時跑；時區設 `Asia/Taipei` 排 13:37，在 05:37 UTC 觸發。部署當下沒有執行。
 - 結果：成功；`FAIL=1` → `Error`（結束代碼 3）；記憶體 64Mi 吃爆 → `OOMKilled`（137）；跑超過 15 秒 → `DeadlineExceeded`，log 留到第 14 筆；3000 行 log → 存最後 64 KB、`log_truncated: true`；手動刪掉 k3s 的 Job → `Disappeared`。
 - 操作：手動跑、重跑（部署修好的 v3 後重跑 v2 失敗的那筆，用 v3 成功，`rerun_of` 指回原本那筆）、有一筆在跑時再按 → `409`、回滾到 v3 後 CronJob 換回 v3 的設定。

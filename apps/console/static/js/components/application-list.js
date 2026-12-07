@@ -30,8 +30,7 @@ const FRAME = `
             <option value="api">API</option>
             <option value="mcp">MCP</option>
             <option value="agent">Agent</option>
-            <option value="cronjob">CronJob（定時執行）</option>
-            <option value="etl">ETL（資料處理）</option>
+            <option value="cronjob">CronJob（排程或手動執行，跑完就結束）</option>
           </select>
         </div>
         <div class="field" data-job-field hidden>

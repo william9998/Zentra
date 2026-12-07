@@ -1,4 +1,4 @@
-"""hello-etl：最小的排程工作（ETL）。印幾行「處理資料」的 log 就結束。見 README.md。
+"""hello-cronjob：最小的排程工作。印幾行「處理資料」的 log 就結束。見 README.md。
 
 用環境變數模擬各種結果（測試平台的執行紀錄用）：
   ROWS=5        處理幾筆
@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 def main() -> int:
     rows = int(os.environ.get("ROWS", "5"))
     pause = float(os.environ.get("SLEEP", "0"))
-    print(f"[{datetime.now(UTC).isoformat()}] hello-etl v{os.environ.get('APP_VERSION', '1')} starting", flush=True)
+    print(f"[{datetime.now(UTC).isoformat()}] hello-cronjob v{os.environ.get('APP_VERSION', '1')} starting", flush=True)
     if os.environ.get("PROBE"):
         host, _, port = os.environ["PROBE"].rpartition(":")
         try:
