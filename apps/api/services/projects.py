@@ -2,7 +2,7 @@
 
 - 每個專案在 k3s 有自己的 namespace（`zentra-apps-<名稱>`）；`default` 沿用平台設定的 `APPS_NAMESPACE`。
   namespace 由 worker 建（`zentra.project.sync`），這裡只登記。
-- 上限：CPU、記憶體（全部 Pod 的上限加總）與 Application 數。k3s 的 ResourceQuota 會擋，
+- 上限：CPU、記憶體（全部 Pod 的上限加總）、Application 數與硬碟大小加總。k3s 的 ResourceQuota 會擋，
   但它擋的時候部署已經開始了（Pod 建不出來），所以**部署前先在這裡算**，超過就當場拒絕並說明差多少。
 - 用量怎麼算（和 k3s 算法一致）：每個 Pod 的上限 = max(app 容器, netguard init 容器)；
   服務 / 背景工作 = 線上版本的 replicas 個 Pod；排程工作 = 1 個 Pod（同時只跑一個，預留給它）。
@@ -30,6 +30,7 @@ from apps.api.schemas import (
     UpdateProjectRequest,
     cpu_millis,
     memory_mib,
+    volume_gib,
 )
 
 DEFAULT_PROJECT = "default"
@@ -75,11 +76,13 @@ def app_footprint(app_type: str, spec: dict[str, Any]) -> Footprint:
     return Footprint(pod.cpu * count, pod.memory * count)
 
 
-def rollout_peak(app_type: str, old: dict[str, Any] | None, new: dict[str, Any]) -> Footprint:
-    """換版時最多同時用多少。先起新再停舊：舊的全部 + 一個新 Pod（maxSurge 1），或新的全部，取大的。"""
+def rollout_peak(app_type: str, old: dict[str, Any] | None, new: dict[str, Any], *,
+                 has_volume: bool = False) -> Footprint:
+    """換版時最多同時用多少。先起新再停舊：舊的全部 + 一個新 Pod（maxSurge 1），或新的全部，取大的。
+    有硬碟的一律先停舊再起新，只算新版。"""
     new_total = app_footprint(app_type, new)
     kind = ApplicationType(app_type)
-    stop_first = kind.is_worker and new.get("rollout") == "stop_first"
+    stop_first = has_volume or (kind.is_worker and new.get("rollout") == "stop_first")
     if old is None or kind.is_job or stop_first:
         return new_total
     old_total = app_footprint(app_type, old)
@@ -92,7 +95,8 @@ def _quota_view(project: Project) -> ProjectQuota:
     return ProjectQuota(
         cpu=format_cpu(project.cpu_millis) if project.cpu_millis else None,
         memory=format_memory(project.memory_mib) if project.memory_mib else None,
-        applications=project.max_applications)
+        applications=project.max_applications,
+        storage=f"{project.storage_gib}Gi" if project.storage_gib else None)
 
 
 async def _live_specs(conn: asyncpg.Connection, project_id: uuid.UUID,
@@ -110,6 +114,13 @@ async def usage(conn: asyncpg.Connection, project: Project, *, exclude: uuid.UUI
     return total
 
 
+async def storage_usage(conn: asyncpg.Connection, project: Project, *, exclude: uuid.UUID | None = None) -> int:
+    """硬碟大小加總（GiB，含刪除中的：硬碟要等 k3s 收掉才真的不見）。"""
+    return await conn.fetchval(
+        "SELECT COALESCE(SUM(volume_gib), 0) FROM applications WHERE project_id = $1 AND id IS DISTINCT FROM $2",
+        project.id, exclude)
+
+
 async def application_count(conn: asyncpg.Connection, project: Project) -> int:
     return await conn.fetchval("SELECT count(*) FROM applications WHERE project_id = $1", project.id)
 
@@ -120,7 +131,8 @@ async def view(conn: asyncpg.Connection, project: Project) -> ProjectResponse:
         project_id=str(project.id), name=project.name, description=project.description,
         namespace=namespace_of(project), quota=_quota_view(project),
         usage=ProjectUsage(cpu=format_cpu(used.cpu), memory=format_memory(used.memory),
-                           applications=await application_count(conn, project)),
+                           applications=await application_count(conn, project),
+                           storage=f"{await storage_usage(conn, project)}Gi"),
         created_at=project.created_at, updated_at=project.updated_at)
 
 
@@ -156,22 +168,23 @@ async def list_projects(conn: asyncpg.Connection) -> list[Project]:
     return [Project.from_row(rec) for rec in recs]
 
 
-def _quota_columns(quota: ProjectQuota) -> tuple[int | None, int | None, int | None]:
+def _quota_columns(quota: ProjectQuota) -> tuple[int | None, int | None, int | None, int | None]:
     return (cpu_millis(quota.cpu) if quota.cpu else None, memory_mib(quota.memory) if quota.memory else None,
-            quota.applications)
+            quota.applications, volume_gib(quota.storage) if quota.storage else None)
 
 
 async def create(conn: asyncpg.Connection, body: CreateProjectRequest) -> Project:
     if body.name == DEFAULT_PROJECT:
         raise ZentraError(ErrorCode.VALIDATION_ERROR, "the default project already exists", 422,
                           details={"field": "name"})
-    cpu, memory, apps = _quota_columns(body.quota)
+    cpu, memory, apps, storage = _quota_columns(body.quota)
     now = datetime.now(UTC)
     try:
         rec = await conn.fetchrow(
             "INSERT INTO projects (id, name, description, namespace, cpu_millis, memory_mib, max_applications, "
-            f"created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING {Project.returning()}",
-            uuid7(), body.name, body.description, NAMESPACE_PREFIX + body.name, cpu, memory, apps, now)
+            "storage_gib, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) "
+            f"RETURNING {Project.returning()}",
+            uuid7(), body.name, body.description, NAMESPACE_PREFIX + body.name, cpu, memory, apps, storage, now)
     except asyncpg.UniqueViolationError:
         raise ZentraError(ErrorCode.VALIDATION_ERROR, f"a project named {body.name!r} already exists", 422,
                           details={"field": "name"}) from None
@@ -180,12 +193,13 @@ async def create(conn: asyncpg.Connection, body: CreateProjectRequest) -> Projec
 
 async def update(conn: asyncpg.Connection, project: Project, body: UpdateProjectRequest) -> Project:
     description = body.description if "description" in body.model_fields_set else project.description
-    cpu, memory, apps = (_quota_columns(body.quota) if body.quota is not None
-                         else (project.cpu_millis, project.memory_mib, project.max_applications))
+    cpu, memory, apps, storage = (
+        _quota_columns(body.quota) if body.quota is not None
+        else (project.cpu_millis, project.memory_mib, project.max_applications, project.storage_gib))
     rec = await conn.fetchrow(
         "UPDATE projects SET description = $2, cpu_millis = $3, memory_mib = $4, max_applications = $5, "
-        f"updated_at = now() WHERE id = $1 RETURNING {Project.returning()}",
-        project.id, description, cpu, memory, apps)
+        f"storage_gib = $6, updated_at = now() WHERE id = $1 RETURNING {Project.returning()}",
+        project.id, description, cpu, memory, apps, storage)
     return Project.from_row(rec)
 
 
@@ -229,17 +243,30 @@ async def check_application_slot(conn: asyncpg.Connection, project: Project) -> 
                      "limit": project.max_applications, "in_use": count})
 
 
-async def check_deploy(conn: asyncpg.Connection, app: Application, new_spec: dict[str, Any]) -> None:
+async def check_deploy(conn: asyncpg.Connection, app: Application, new_spec: dict[str, Any], *,
+                       volume_gib: int | None = None) -> None:
     """部署 / 回滾前：這個版本上線過程中最多用多少，加上同專案其他 Application，會不會超過上限。
+    `volume_gib` = 部署後的硬碟大小（加大才檢查硬碟上限；縮小、不變不擋）。
 
     鎖住專案列：同一個專案的部署請求一個一個算，不會兩個各自剛好沒超、加起來超過。
     """
     project = await load_by_id(conn, app.project_id, for_update=True)
+    if (project.storage_gib is not None and volume_gib is not None
+            and volume_gib > (app.volume_gib or 0)):
+        others = await storage_usage(conn, project, exclude=app.id)
+        if others + volume_gib > project.storage_gib:
+            raise ZentraError(
+                ErrorCode.VALIDATION_ERROR,
+                f"project {project.name} allows {project.storage_gib}Gi of volumes in total; {others}Gi is used by "
+                f"other applications and this needs {volume_gib}Gi (over by {others + volume_gib - project.storage_gib}Gi). "
+                "Choose a smaller spec.volume.size, or raise the project's storage quota", 422,
+                details={"field": "quota", "reason": "PROJECT_QUOTA", "resource": "storage",
+                         "limit": f"{project.storage_gib}Gi", "in_use": f"{others}Gi", "needed": f"{volume_gib}Gi"})
     if project.cpu_millis is None and project.memory_mib is None:
         return
     old = await conn.fetchval("SELECT spec FROM application_revisions WHERE id = $1", app.live_revision_id) \
         if app.live_revision_id else None
-    peak = rollout_peak(app.type, old, new_spec)
+    peak = rollout_peak(app.type, old, new_spec, has_volume=volume_gib is not None)
     others = await usage(conn, project, exclude=app.id)
     if project.cpu_millis is not None and others.cpu + peak.cpu > project.cpu_millis:
         raise _over("cpu", project, others.cpu, peak.cpu, project.cpu_millis, format_cpu)

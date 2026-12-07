@@ -43,6 +43,12 @@ const FRAME = `
           <input type="text" id="prj-apps" inputmode="numeric" value="20" aria-describedby="prj-apps-hint">
           <p class="field-hint" id="prj-apps-hint">留空 = 不限。</p>
         </div>
+        <div class="field">
+          <label for="prj-storage">硬碟上限</label>
+          <input type="text" id="prj-storage" autocomplete="off" spellcheck="false" value="20Gi"
+                 aria-describedby="prj-storage-hint">
+          <p class="field-hint" id="prj-storage-hint">全部 Application 硬碟大小加總，例 20Gi。留空 = 不限。</p>
+        </div>
       </div>
       <div class="form-actions">
         <button type="submit" class="btn-primary" data-prj-create disabled>建立專案</button>
@@ -105,7 +111,8 @@ export function mount(root, props = {}) {
     const cpu = make('prj-edit-cpu', 'CPU 上限（留空 = 不限）', project.quota.cpu);
     const memory = make('prj-edit-memory', '記憶體上限（留空 = 不限）', project.quota.memory);
     const apps = make('prj-edit-apps', 'Application 數上限（留空 = 不限）', project.quota.applications);
-    return { box, desc, cpu, memory, apps };
+    const storage = make('prj-edit-storage', '硬碟上限（留空 = 不限）', project.quota.storage);
+    return { box, desc, cpu, memory, apps, storage };
   };
 
   const rowNode = (project) => {
@@ -120,6 +127,7 @@ export function mount(root, props = {}) {
     head.append(el('span', 'text-xs text-secondary', usageText('記憶體', project.usage.memory, project.quota.memory)));
     head.append(el('span', 'text-xs text-secondary',
       usageText('Application', project.usage.applications, project.quota.applications)));
+    head.append(el('span', 'text-xs text-secondary', usageText('硬碟', project.usage.storage, project.quota.storage)));
     const actions = el('div', 'data-row-actions');
     const edit = el('button', 'btn-ghost btn-sm', editing === project.name ? '取消' : '改上限');
     edit.type = 'button';
@@ -175,7 +183,7 @@ export function mount(root, props = {}) {
       const updated = await updateProject(project.name, {
         description: orNull(inputs.desc.value),
         quota: { cpu: orNull(inputs.cpu.value), memory: orNull(inputs.memory.value),
-          applications: apps === null ? null : Number(apps) },
+          applications: apps === null ? null : Number(apps), storage: orNull(inputs.storage.value) },
       });
       rows = rows.map((item) => (item.name === updated.name ? updated : item));
       editing = null;
@@ -219,6 +227,7 @@ export function mount(root, props = {}) {
           cpu: orNull(root.querySelector('#prj-cpu').value),
           memory: orNull(root.querySelector('#prj-memory').value),
           applications: apps === null ? null : Number(apps),
+          storage: orNull(root.querySelector('#prj-storage').value),
         },
       });
       rows = [...rows, created];

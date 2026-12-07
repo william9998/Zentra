@@ -259,7 +259,8 @@ def build_tools(key: McpKey, *, console_url: str) -> list[Tool]:
         (app_revisions, "Versions (image digest + spec), newest first. Use the number with app_rollback.", _READ),
         (app_create, "Create an application (it does not deploy). Types: api / mcp / agent listen on a port and "
                      "get a URL; cronjob runs to completion on spec.job.schedule or on demand; worker runs all "
-                     "the time without a port.", _WRITE),
+                     "the time without a port. spec.volume {\"size\": \"5Gi\"} gives it a disk at /data that "
+                     "survives deploys and restarts (single copy only; it cannot be removed later).", _WRITE),
         (app_update, "Change the description or the spec used by the NEXT deploy. Does not redeploy.", _WRITE),
         (app_deploy, "Deploy an image. Returns at once with a deployment_id (status PENDING); poll "
                      "app_deployment. A new version only takes over once it is healthy; if it fails the live "

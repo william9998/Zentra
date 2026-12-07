@@ -12,6 +12,14 @@
 | NetworkPolicy `app-<name>-callers` | 同專案裡誰可以連進來（`spec.callers` 有寫才有）；namespace 另有一條 `internal-callers` 讓那些 app 連得出去（`sync_internal`） |
 | CronJob（排程工作、有排程才有） | 照 `spec.job.schedule` 建 Job；手動 / 重跑直接建 Job `app-<name>-r-<id>` |
 | Secret `app-<name>-env-<部署 id>` | `spec.secrets` 的值（有引用才有）。每次部署一份、建了就不改（immutable） |
+| PersistentVolumeClaim `app-<name>-data` | 硬碟（有 `volume` 才有），掛在 `/data`。跟著 Application，刪 Application 才刪 |
+
+## 硬碟
+
+用 k3s 內建的 local-path（資料在節點的 `/var/lib/rancher/k3s/storage/` 底下）。它不硬擋大小、也不能改大小，
+所以 PVC 維持建立時的大小，大小由平台記帳（specs/application.md〈硬碟〉）。
+有硬碟的 Application 一律先停舊的再起新的（Deployment `Recreate`），同時只有一份在寫。
+實際用量由 `zentra-storage` namespace 的 disk-meter 量（`read_disk_meter`）。
 
 ## MCP 檢查（`type = mcp`）
 
@@ -45,7 +53,7 @@ k3s 的准入規則（35-projects.yaml）限制 worker 只能碰 `zentra-apps-*`
 ## 安全基線（不管使用者怎麼設都一樣）
 
 - 非 root（uid 65534）、拿掉所有 capability、不能提權、seccomp `RuntimeDefault`
-- 根目錄唯讀，只有 `/tmp` 可寫
+- 根目錄唯讀，只有 `/tmp` 可寫（有硬碟的再加 `/data`）
 - 沒有 k3s 憑證（`automountServiceAccountToken: false`）、沒有其他服務的環境變數
 - namespace 的 Pod Security `restricted` 再擋一次（driver 漏設時的第二道關）
 - 連出：namespace 預設全擋；使用者開的網段一律挖掉平台網段（`APPS_EGRESS_DENY_CIDRS` + 每個節點的 IP）
@@ -56,6 +64,7 @@ from __future__ import annotations
 
 import copy
 import ipaddress
+import json
 import logging
 import re
 import time
@@ -103,6 +112,10 @@ MAX_RUN_LOG_LINES = 20000
 MAX_LOG_PODS = 10
 MAX_LOG_CHARS = 256 * 1024
 APP_CONTAINER = "app"
+VOLUME_MOUNT_PATH = "/data"
+#: 量硬碟用量的 DaemonSet（deploy/k3s/manifests/60-storage.yaml）。
+DISK_METER_NAMESPACE = "zentra-storage"
+DISK_METER_LABEL = "app.kubernetes.io/name=disk-meter"
 NETGUARD_SECONDS = 60
 #: 連續重啟這麼多次就不等了，直接判失敗（多半是程式一啟動就掛）。
 MAX_RESTARTS_DURING_ROLLOUT = 3
@@ -152,6 +165,8 @@ class AppTarget:
     pull_secret: str | None = None
     #: Application 的類型。`mcp` 會多一道 MCP 檢查。
     app_type: str = "api"
+    #: 硬碟大小（GiB）；None = 沒有硬碟。來自 Application（不是 revision），回滾到沒有硬碟的版本也照樣掛。
+    volume_gib: int | None = None
 
     @property
     def is_worker(self) -> bool:
@@ -166,6 +181,10 @@ class AppTarget:
 
 def resource_name(app_name: str) -> str:
     return f"app-{app_name}"
+
+
+def volume_claim_name(app_name: str) -> str:
+    return f"{resource_name(app_name)}-data"
 
 
 def env_secret_name(app_name: str, deployment_id: str) -> str:
@@ -348,7 +367,8 @@ class K3sAppsDriver:
                 "requests": {"cpu": "50m", "memory": limits["memory"]},
             },
             "securityContext": self._LOCKED_DOWN,
-            "volumeMounts": [{"name": "tmp", "mountPath": "/tmp"}],
+            "volumeMounts": [{"name": "tmp", "mountPath": "/tmp"}] + (
+                [{"name": "data", "mountPath": VOLUME_MOUNT_PATH}] if target.volume_gib else []),
         }
 
     def _pod_spec(self, target: AppTarget, app: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -377,7 +397,9 @@ class K3sAppsDriver:
             "initContainers": [netguard],
             "containers": [app],
             "imagePullSecrets": [{"name": target.pull_secret}] if target.pull_secret else [],
-            "volumes": [{"name": "tmp", "emptyDir": {"sizeLimit": "256Mi"}}],
+            "volumes": [{"name": "tmp", "emptyDir": {"sizeLimit": "256Mi"}}] + (
+                [{"name": "data", "persistentVolumeClaim": {"claimName": volume_claim_name(target.name)}}]
+                if target.volume_gib else []),
         }
 
     def render_deployment(self, target: AppTarget, *, timeout_seconds: int) -> dict[str, Any]:
@@ -400,7 +422,8 @@ class K3sAppsDriver:
             # 換版時舊容器先等 5 秒才收到 SIGTERM：入口要一兩秒才知道它下線了，
             # 這段時間進來的請求還會送到它。實測不等的話換版那一刻會有 502。
             # 用 k3s 內建的 sleep，不靠 image 裡有沒有 sleep 指令。
-            "lifecycle": {"preStop": {"sleep": {"seconds": 5}}},
+            # 有硬碟的是先停舊再起新，這段時間本來就沒有別的 Pod 能接，等了只是多斷 5 秒。
+            **({} if target.volume_gib else {"lifecycle": {"preStop": {"sleep": {"seconds": 5}}}}),
         }
         labels = self._labels(target)
         pod_labels = {**labels, DEPLOYMENT_LABEL: target.deployment_id}
@@ -417,7 +440,9 @@ class K3sAppsDriver:
                 "replicas": spec["replicas"],
                 "selector": {"matchLabels": {APP_LABEL: target.name}},
                 # 新的先起來、通過健康檢查，才收舊的：新版壞掉時舊版一直在服務。
-                "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}},
+                # 有硬碟的例外：先收舊的再起新的，同時只有一份在寫（換版會中斷幾秒）。
+                "strategy": ({"type": "Recreate"} if target.volume_gib else
+                             {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}),
                 "progressDeadlineSeconds": timeout_seconds,
                 "revisionHistoryLimit": 5,
                 "template": {
@@ -430,7 +455,7 @@ class K3sAppsDriver:
     def _render_worker(self, target: AppTarget, *, timeout_seconds: int) -> dict[str, Any]:
         """背景工作：沒有 port、沒有健康檢查。容器在跑就算就緒，再撐 `WORKER_STABLE_SECONDS` 秒才算可用。"""
         labels = self._labels(target)
-        if target.spec.get("rollout") == "stop_first":
+        if target.spec.get("rollout") == "stop_first" or target.volume_gib:
             # 先收舊的再起新的：同時只會有一份在跑（例：聊天機器人同時兩份會互搶訊息）。
             strategy: dict[str, Any] = {"type": "Recreate"}
         else:
@@ -500,6 +525,7 @@ class K3sAppsDriver:
         """排程工作「上線」= 換掉下次排程要用的版本，**不會**現在就跑。沒有排程就不留 CronJob（只能手動跑）。"""
         name = resource_name(target.name)
         try:
+            self.ensure_volume(target)
             egress = self.render_egress(target, extra_deny=self._node_networks())
             if egress is None:
                 self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
@@ -871,6 +897,7 @@ class K3sAppsDriver:
         """把 target 寫進 k3s（不等它上線）。順序：網路規則 → Deployment → Service → Ingress（背景工作沒有後兩個）。"""
         name = resource_name(target.name)
         try:
+            self.ensure_volume(target)
             egress = self.render_egress(target, extra_deny=self._node_networks())
             if egress is None:
                 self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
@@ -895,6 +922,49 @@ class K3sAppsDriver:
         except ApiException as exc:
             raise RolloutFailed(f"k3s rejected the resources: {exc.status} {_reason(exc)}",
                                 stage="APPLY") from exc
+
+    def ensure_volume(self, target: AppTarget) -> None:
+        """有硬碟就確保 PVC 在。已經有了就不動：local-path 不能改大小，大小由平台記帳。"""
+        if not target.volume_gib:
+            return
+        body = {
+            "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": volume_claim_name(target.name), "namespace": self.namespace,
+                         "labels": self._labels(target)},
+            "spec": {"accessModes": ["ReadWriteOnce"],
+                     "resources": {"requests": {"storage": f"{target.volume_gib}Gi"}}},
+        }
+        try:
+            self.core.create_namespaced_persistent_volume_claim(self.namespace, body)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+
+    def read_disk_meter(self) -> tuple[float, dict[tuple[str, str], int]] | None:
+        """disk-meter 最近一次量到的結果：(量的時間 epoch 秒, {(namespace, PVC 名稱): bytes})。量不到回 None。
+
+        disk-meter 每 5 分鐘在 stdout 印一行 JSON：`{"at": <epoch>, "kib": {"<目錄名>": <KiB>, ...}}`，
+        目錄名是 local-path 取的 `pvc-<uid>_<namespace>_<PVC 名稱>`。
+        """
+        pods = self.core.list_namespaced_pod(DISK_METER_NAMESPACE, label_selector=DISK_METER_LABEL).items
+        running = [pod for pod in pods if pod.status and pod.status.phase == "Running"]
+        if not running:
+            return None
+        text = self.core.read_namespaced_pod_log(running[0].metadata.name, DISK_METER_NAMESPACE, tail_lines=5)
+        for line in reversed((text or "").splitlines()):
+            try:
+                data = json.loads(line)
+                at = float(data["at"])
+                sizes = data["kib"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            usage: dict[tuple[str, str], int] = {}
+            for directory, kib in sizes.items():
+                parts = directory.split("_", 2)
+                if len(parts) == 3 and parts[0].startswith("pvc-"):
+                    usage[(parts[1], parts[2])] = int(kib) * 1024
+            return at, usage
+        return None
 
     def _upsert(self, body: dict, create, update) -> None:
         try:
@@ -1274,6 +1344,8 @@ class K3sAppsDriver:
         self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
         self._delete(self.net.delete_namespaced_network_policy, f"{name}-callers")
         self.prune_env_secrets(app_name, keep=set())
+        # 硬碟最後刪：k3s 會等用它的 Pod 都結束才真的刪（local-path 連資料一起清掉）。
+        self._delete(self.core.delete_namespaced_persistent_volume_claim, volume_claim_name(app_name))
 
 
 _CPU_UNITS = {"n": 1e-6, "u": 1e-3, "m": 1.0, "": 1000.0}

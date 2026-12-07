@@ -16,9 +16,10 @@ limactl stop zentra-k3s                                            # 關機
 | `manifests/00-namespace.yaml` | `zentra-agents`，Pod Security `restricted`（擋 root、特權、提權） |
 | `manifests/10-rbac.yaml` | worker 的身分，權限只到 `zentra-agents` |
 | `manifests/20-network.yaml` | 全部拒絕，只准連出到 `192.168.5.2:8001`（app 的容器入口，只有 `/internal/*`） |
-| `manifests/30-apps.yaml` | Application 的 `zentra-apps`（`default` 專案）：Pod Security `restricted`、預設全擋、只准入口連進來（同專案互連的規則由 worker 照 `spec.callers` 建）、worker 的權限 ClusterRole `zentra-app-manager`（含 MCP 檢查用的 `pods/proxy`、`pods/status`；只用 RoleBinding 綁，每個專案的 namespace 各一份；`specs/application.md`） |
+| `manifests/30-apps.yaml` | Application 的 `zentra-apps`（`default` 專案）：Pod Security `restricted`、預設全擋、只准入口連進來（同專案互連的規則由 worker 照 `spec.callers` 建）、worker 的權限 ClusterRole `zentra-app-manager`（含 MCP 檢查用的 `pods/proxy`、`pods/status`，硬碟的 `persistentvolumeclaims`；只用 RoleBinding 綁，每個專案的 namespace 各一份；`specs/application.md`） |
 | `manifests/35-projects.yaml` | 專案：worker 能建 `zentra-apps-*` namespace 並綁 `zentra-app-manager`；兩條准入規則（ValidatingAdmissionPolicy）把它收窄成只能碰 `zentra-apps-*`、一定帶 `restricted`、只能綁給自己（`specs/application.md`〈Project〉） |
 | `manifests/40-ingress.yaml` | Application 的入口：Traefik（hostNetwork，聽 VM 的 `:18080`，轉到主機 `127.0.0.1:18080`） |
+| `manifests/60-storage.yaml` | Application 硬碟的用量：`zentra-storage` namespace 的 disk-meter（DaemonSet，唯讀掛節點的 `/var/lib/rancher/k3s/storage`，每 5 分鐘 `du` 一次印在 log），worker 只能列它的 Pod、讀 log（`specs/application.md`〈硬碟〉）。沒套用時硬碟照樣能用，只是量不到用量（不能縮小） |
 | `manifests/50-monitoring.yaml` | 監控（`monitoring/README.md`〈k3s 上的 Application〉）：kube-state-metrics、Traefik 數字的 Service、把 Application 的 log 推到監控主機 Loki 的 Alloy，以及監控主機用的唯讀憑證 `zentra-metrics-reader`（只有 `nodes/metrics` 與兩個指定 Service 的 `services/proxy`）。平台不依賴它 |
 | `kubeconfig.worker` | `up.sh` 產生，gitignore；worker 用它連 k3s |
 | `../../monitoring/server/k3s/` | `up.sh` 產生，gitignore；監控主機的 Prometheus 讀 k3s 數字用的唯讀 token 與 CA |
@@ -94,4 +95,4 @@ Pod 取工作和 KEDA 問數量都會變成 401，Run 一直排隊。worker 每�
 - 網路隔離只有一層（見上）。正式環境在主機防火牆再補一層。
 - `/workspace` 是記憶體型暫存空間，k3s 不能設 `noexec`，裡面的檔案可以執行。根目錄照樣唯讀。
 
-已經架好的叢集更新 manifests 後重跑 `./up.sh`（或 `kubectl apply -f deploy/k3s/manifests/`）：例 MCP 檢查需要新加的權限，沒套用會失敗在 stage `MCP`。
+已經架好的叢集更新 manifests 後重跑 `./up.sh`（或 `kubectl apply -f deploy/k3s/manifests/`）：例 MCP 檢查需要新加的權限，沒套用會失敗在 stage `MCP`；硬碟需要 `persistentvolumeclaims` 權限，沒套用會失敗在 stage `APPLY`。

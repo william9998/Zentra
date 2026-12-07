@@ -310,6 +310,7 @@ class Application(RowMixin):
     COLUMNS: ClassVar[tuple[str, ...]] = (
         "id", "name", "type", "description", "spec", "live_revision_id",
         "deleting_at", "created_at", "updated_at", "schedule_paused_at", "project_id",
+        "volume_gib", "volume_used_bytes", "volume_measured_at",
     )
     id: uuid.UUID
     name: str
@@ -324,6 +325,11 @@ class Application(RowMixin):
     schedule_paused_at: datetime | None
     #: 屬於哪個專案（projects）。不能改。
     project_id: uuid.UUID
+    #: 硬碟大小（GiB，平台記帳用）；None = 沒有硬碟。硬碟屬於 Application，不屬於某個版本。
+    volume_gib: int | None = None
+    #: 最近一次量到的實際用量（worker 每 5 分鐘量一次）；None = 還沒量到。
+    volume_used_bytes: int | None = None
+    volume_measured_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,7 +484,7 @@ class Project(RowMixin):
     TABLE: ClassVar[str] = "projects"
     COLUMNS: ClassVar[tuple[str, ...]] = (
         "id", "name", "description", "namespace", "cpu_millis", "memory_mib", "max_applications",
-        "created_at", "updated_at",
+        "created_at", "updated_at", "storage_gib",
     )
     id: uuid.UUID
     name: str
@@ -491,6 +497,8 @@ class Project(RowMixin):
     max_applications: int | None
     created_at: datetime
     updated_at: datetime
+    #: 硬碟總量上限（GiB）；None = 不限。
+    storage_gib: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

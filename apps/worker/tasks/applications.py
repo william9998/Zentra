@@ -141,11 +141,12 @@ def _revision(conn, revision_id: uuid.UUID) -> ApplicationRevision:
 
 
 def _target(app_name: str, app_type: str, deployment_id: uuid.UUID, revision: ApplicationRevision,
-            pull_secret: str | None):
+            pull_secret: str | None, volume_gib: int | None = None):
     from apps.sandbox.drivers.k3s_apps import AppTarget
 
     return AppTarget(name=app_name, deployment_id=str(deployment_id), revision=revision.number,
-                     image_ref=revision.image_ref, spec=revision.spec, pull_secret=pull_secret, app_type=app_type)
+                     image_ref=revision.image_ref, spec=revision.spec, pull_secret=pull_secret, app_type=app_type,
+                     volume_gib=volume_gib)
 
 
 def _pull_secret(driver, image_ref: str) -> str | None:
@@ -300,6 +301,7 @@ def _deploy(task, did: uuid.UUID) -> None:
             previous_deployment = rec["id"] if rec else None
         app_name = app.name
         app_type = app.type
+        volume = app.volume_gib  # 硬碟跟著 Application：新版、退回的舊版都掛
         paused = app.schedule_paused_at is not None
         project_id = app.project_id
         project = _project(conn, project_id)
@@ -321,7 +323,7 @@ def _deploy(task, did: uuid.UUID) -> None:
     try:
         _check_platform(driver, revision)
         secrets = _secret_values(revision, ciphertexts)
-        target = _target(app_name, app_type, did, revision, _pull_secret(driver, revision.image_ref))
+        target = _target(app_name, app_type, did, revision, _pull_secret(driver, revision.image_ref), volume)
         if secrets:
             driver.ensure_env_secret(target, secrets)
         if _is_job(app_type):
@@ -334,13 +336,14 @@ def _deploy(task, did: uuid.UUID) -> None:
     except RolloutFailed as exc:
         log.warning("deployment failed app=%s deployment=%s stage=%s: %s", app_name, did, exc.stage, exc)
         if exc.stage not in ("IMAGE", "CONFIG"):  # 這兩種還沒動到 k3s 的 workload，不用退
-            _restore(driver, app_name, app_type, previous, previous_deployment, timeout, paused=paused)
+            _restore(driver, app_name, app_type, previous, previous_deployment, timeout, paused=paused,
+                     volume=volume)
         driver.prune_env_secrets(app_name, _keep(driver, app_name, app_type, keep_on_failure))
         _finish(did, DeploymentStatus.FAILED, error=_error(str(exc), exc.stage, exc.details))
         return
     except Exception as exc:
         log.exception("deployment crashed app=%s deployment=%s", app_name, did)
-        _restore(driver, app_name, app_type, previous, previous_deployment, timeout, paused=paused)
+        _restore(driver, app_name, app_type, previous, previous_deployment, timeout, paused=paused, volume=volume)
         driver.prune_env_secrets(app_name, _keep(driver, app_name, app_type, keep_on_failure))
         _finish(did, DeploymentStatus.FAILED, error=_error(f"unexpected error: {type(exc).__name__}", "APPLY"))
         return
@@ -369,14 +372,16 @@ def _keep(driver, app_name: str, app_type: str, keep: set[str]) -> set[str]:
 
 
 def _restore(driver, app_name: str, app_type: str, previous: ApplicationRevision | None,
-             previous_deployment: uuid.UUID | None, timeout: int, *, paused: bool = False) -> None:
-    """新版沒上線：退回原本的版本；第一次部署就整組收掉，不留一半的東西。失敗只記 log。"""
+             previous_deployment: uuid.UUID | None, timeout: int, *, paused: bool = False,
+             volume: int | None = None) -> None:
+    """新版沒上線：退回原本的版本；第一次部署就整組收掉，不留一半的東西（硬碟也是：還沒上線過，
+    裡面只有失敗那次寫的東西）。失敗只記 log。"""
     try:
         if previous is None or previous_deployment is None:
             driver.teardown(app_name)
             return
         target = _target(app_name, app_type, previous_deployment, previous,
-                         _pull_secret(driver, previous.image_ref))
+                         _pull_secret(driver, previous.image_ref), volume)
         if _is_job(app_type):
             driver.apply_job(target, paused=paused)
             return
@@ -567,7 +572,8 @@ def start_run(self, run_id: str) -> None:
     deployment_id = run.deployment_id or rid
     try:
         _check_platform(driver, revision)
-        target = _target(app.name, app.type, deployment_id, revision, _pull_secret(driver, revision.image_ref))
+        target = _target(app.name, app.type, deployment_id, revision, _pull_secret(driver, revision.image_ref),
+                         app.volume_gib)
         secrets = _secret_values(revision, ciphertexts)
         if secrets:
             # 線上那次部署的快照通常已經在（建了就不改）；被清掉了才用現在的值補建。
@@ -835,3 +841,37 @@ def project_delete(self, namespace: str) -> None:
         log.warning("could not delete namespace %s: %s %s", namespace, exc.status, exc.reason)
         raise self.retry(countdown=10) from exc
     log.info("project namespace deleted namespace=%s", namespace)
+
+
+@celery_app.task(name="zentra.app.measure_volumes")
+def measure_volumes() -> None:
+    """把 disk-meter 量到的硬碟用量寫回 DB（specs/application.md〈硬碟〉）。每分鐘看一次，disk-meter 每 5 分鐘量一次。
+
+    量不到（disk-meter 沒在跑、還沒量到這顆硬碟）就不動，留著上一次的數字與時間。
+    """
+    from apps.sandbox.drivers.k3s_apps import volume_claim_name
+
+    with db.connection() as conn:
+        recs = conn.execute(
+            "SELECT a.id, a.name, p.namespace, a.volume_measured_at FROM applications a "
+            "JOIN projects p ON p.id = a.project_id WHERE a.volume_gib IS NOT NULL").fetchall()
+    if not recs:
+        return
+    try:
+        reading = _k3s().read_disk_meter()
+    except NotConfigured:
+        return
+    except Exception:  # noqa: BLE001 —— 量不到只是少一筆數字
+        log.exception("could not read the disk meter")
+        return
+    if reading is None:
+        return
+    at, usage = reading
+    measured_at = datetime.fromtimestamp(at, UTC)
+    with db.transaction() as conn:
+        for rec in recs:
+            used = usage.get((rec["namespace"] or settings.apps_namespace, volume_claim_name(rec["name"])))
+            if used is None or (rec["volume_measured_at"] and rec["volume_measured_at"] >= measured_at):
+                continue
+            conn.execute("UPDATE applications SET volume_used_bytes = %(u)s, volume_measured_at = %(at)s "
+                         "WHERE id = %(id)s", {"u": used, "at": measured_at, "id": rec["id"]})

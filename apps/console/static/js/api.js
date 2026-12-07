@@ -1012,6 +1012,14 @@ function viewApplication(raw) {
     deleting: raw.deleting === true,
     // AI（MCP）送來、還在等人處理的刪除申請。
     deleteRequest: raw.delete_request ? viewDeleteRequest(raw.delete_request) : null,
+    // 硬碟（specs/application.md〈硬碟〉）。沒有是 null。usedBytes 還沒量到是 null。
+    volume: raw.volume ? {
+      mountPath: raw.volume.mount_path || '/data',
+      size: raw.volume.size,
+      usedBytes: typeof raw.volume.used_bytes === 'number' ? raw.volume.used_bytes : null,
+      measuredAt: toDate(raw.volume.measured_at),
+      over: raw.volume.over === true,
+    } : null,
     createdAt: toDate(raw.created_at),
     updatedAt: toDate(raw.updated_at),
   };
@@ -1573,8 +1581,10 @@ function viewProject(raw) {
     description: raw.description,
     namespace: raw.namespace,
     // null = 不限。
-    quota: { cpu: quota.cpu ?? null, memory: quota.memory ?? null, applications: quota.applications ?? null },
-    usage: { cpu: usage.cpu || '0', memory: usage.memory || '0', applications: usage.applications || 0 },
+    quota: { cpu: quota.cpu ?? null, memory: quota.memory ?? null, applications: quota.applications ?? null,
+      storage: quota.storage ?? null },
+    usage: { cpu: usage.cpu || '0', memory: usage.memory || '0', applications: usage.applications || 0,
+      storage: usage.storage || '0' },
     createdAt: toDate(raw.created_at),
     updatedAt: toDate(raw.updated_at),
   };

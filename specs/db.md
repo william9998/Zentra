@@ -47,8 +47,8 @@ docker compose exec -T app python -m apps.api.migrations
 | `agent_secrets` | 機密 | `(agent_id, name)`，Fernet |
 | `agent_egress_rules` | 白名單 | UNIQUE `(agent_id, host)`；`auth_secret_name` / `auth_header` 成對 |
 | `agent_email_sender` | 寄件者 | port ∈ 25 / 465 / 587；收件人 1–10；沒有密碼欄位 |
-| `projects` | 專案（`specs/application.md`〈Project〉） | `name` 唯一；`namespace` 唯一，`NULL` = 用 `APPS_NAMESPACE`（只有 `default`，id 固定 `00000000-0000-7000-8000-000000000001`）；`cpu_millis` / `memory_mib` / `max_applications` 上限，`NULL` = 不限 |
-| `applications` | Application（`specs/application.md`） | `name` 唯一（全平台，不分專案）、DNS label（≤ 30）；`project_id` 必填，建立後不改；`type` ∈ api / mcp / agent / cronjob / worker；`spec` = 下一次部署用的設定；`live_revision_id` 線上版本；`deleting_at` 非 NULL = 刪除中；`schedule_paused_at` 非 NULL = 排程暫停（排程工作） |
+| `projects` | 專案（`specs/application.md`〈Project〉） | `name` 唯一；`namespace` 唯一，`NULL` = 用 `APPS_NAMESPACE`（只有 `default`，id 固定 `00000000-0000-7000-8000-000000000001`）；`cpu_millis` / `memory_mib` / `max_applications` / `storage_gib` 上限，`NULL` = 不限 |
+| `applications` | Application（`specs/application.md`） | `name` 唯一（全平台，不分專案）、DNS label（≤ 30）；`project_id` 必填，建立後不改；`type` ∈ api / mcp / agent / cronjob / worker；`spec` = 下一次部署用的設定；`live_revision_id` 線上版本；`deleting_at` 非 NULL = 刪除中；`schedule_paused_at` 非 NULL = 排程暫停（排程工作）；`volume_gib` 硬碟大小（平台記帳用，NULL = 沒有硬碟），`volume_used_bytes` / `volume_measured_at` 最近量到的實際用量（worker 每分鐘寫回） |
 | `application_revisions` | image digest + spec 的不可變組合 | `number` 每個 Application 從 1 起；UNIQUE `(application_id, image_digest, spec_hash)` 同組合重用；`platforms` image 支援的平台 |
 | `application_deployments` | 一次部署 | `status` ∈ PENDING / IN_PROGRESS / SUCCEEDED / FAILED / SUPERSEDED；同 Application 同時最多一筆 IN_PROGRESS（worker 保證）；partial unique `(application_id, idempotency_key)`；`request_hash` 判斷同 key 是否同內容；`requested_image` 呼叫端原本送的（可能是 tag）；`mcp_check` MCP 檢查通過的摘要（`type = mcp`，其他是 NULL） |
 | `registry_credentials` | 一個 registry 主機的唯讀憑證 | `host` 唯一（`docker.io` 已正規化）；`ciphertext` 用 `ZENTRA_APPS_SECRET_KEY`（不是 `ZENTRA_SECRET_KEY`）加密；`last_four` 給畫面 |
