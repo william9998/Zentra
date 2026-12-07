@@ -65,7 +65,7 @@ def is_job(app_type: str) -> bool:
 def check_spec(spec: ApplicationSpec, app_type: str) -> dict[str, Any]:
     """平台設定相關的檢查（schema 檢查不到的部分），回傳要存的 dict。
 
-    排程工作（cronjob / etl）不用 port、健康檢查、網址：明寫了就 422，沒寫就不存；`job` 省略 = 全用預設。
+    排程工作（cronjob）不用 port、健康檢查、網址：明寫了就 422，沒寫就不存；`job` 省略 = 全用預設。
     服務類型不能有 `job`。
     """
     if is_job(app_type):
@@ -79,7 +79,7 @@ def check_spec(spec: ApplicationSpec, app_type: str) -> dict[str, Any]:
             spec = spec.model_copy(update={"job": JobSpec()})
     elif spec.job is not None:
         raise ZentraError(ErrorCode.VALIDATION_ERROR,
-                          f"spec.job only applies to cronjob / etl applications, not {app_type}", 422,
+                          f"spec.job only applies to cronjob applications, not {app_type}", 422,
                           details={"field": "spec.job"})
     settings = get_settings()
     if spec.replicas > settings.apps_max_replicas:
@@ -565,7 +565,7 @@ async def require_secrets(conn: asyncpg.Connection, app: Application, spec: dict
 def _require_job(app: Application) -> None:
     if not is_job(app.type):
         raise ZentraError(ErrorCode.VALIDATION_ERROR,
-                          f"runs are for cronjob / etl applications; {app.name} is {app.type}", 422,
+                          f"runs are for cronjob applications; {app.name} is {app.type}", 422,
                           details={"field": "type"})
 
 

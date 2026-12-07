@@ -274,7 +274,7 @@ class K3sAppsDriver:
             },
         }
 
-    # ── 排程工作（cronjob / etl）────────────────────────────────────────
+    # ── 排程工作（cronjob）────────────────────────────────────────
 
     def render_job_spec(self, target: AppTarget, *, run_id: str | None = None) -> dict[str, Any]:
         """一次執行的 Job 內容。排程（CronJob 的 jobTemplate）和手動（直接建 Job）共用。"""

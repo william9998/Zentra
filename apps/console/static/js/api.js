@@ -885,7 +885,7 @@ export const DEPLOYMENT_STATUS = Object.freeze({
 });
 
 /** 排程工作（跑完就結束，照排程或手動觸發）。和服務（常駐、有網址）走不同的畫面。 */
-export const JOB_APP_TYPES = Object.freeze(['cronjob', 'etl']);
+export const JOB_APP_TYPES = Object.freeze(['cronjob']);
 export const isJobApp = (type) => JOB_APP_TYPES.includes(type);
 
 /** 排程工作一次執行的狀態（和 Agent 的 Run 是不同的東西）。 */

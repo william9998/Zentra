@@ -80,7 +80,7 @@ curl -s -X POST "http://localhost:8000/v1/agents/$AGENT_ID/runs:invoke" \
 
 For MCP, issue a key in the Console (`/console/mcp`) and tick the agent; it appears as the tool `my-agent__default`.
 
-Services that listen on their own port (any language, no SDK) are **Applications**: create one at `/console/applications`, paste an image, get a URL. Scheduled jobs (CronJob / ETL) run on a cron schedule or on demand, with a run history and saved logs. Deploy from CI with [`examples/github-actions/`](examples/github-actions/). Details: [specs/application.md](specs/application.md).
+Services that listen on their own port (any language, no SDK) are **Applications**: create one at `/console/applications`, paste an image, get a URL. Scheduled jobs (CronJob) run on a cron schedule or on demand, with a run history and saved logs. Deploy from CI with [`examples/github-actions/`](examples/github-actions/). Details: [specs/application.md](specs/application.md).
 Rules and `ctx` features: [`specs/agent.md`](specs/agent.md).
 
 ## Project layout
