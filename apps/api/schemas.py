@@ -15,7 +15,8 @@ from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from apps.api.enums import (
-    AgentSourceType, AgentVersionStatus, ApplicationType, DeploymentStatus, ErrorCode, EventType, JobRunStatus,
+    AgentSourceType, AgentVersionStatus, ApplicationType, DeleteRequestStatus, DeploymentStatus, ErrorCode, EventType,
+    JobRunStatus,
     JobRunTrigger,
 )
 
@@ -350,6 +351,14 @@ class CreateMcpKeyRequest(StrictRequest):
     name: str = Field(min_length=1, max_length=128,
                       description="給人看的名字，例如對端 AI 平台名。")
     agent_ids: list[str] = Field(default_factory=list, max_length=200)
+    #: 開了，這把 key 多出管理 Application 的工具（部署、回滾…；刪除只能申請）。
+    manage_applications: bool = False
+
+
+class SetMcpKeyPermissionsRequest(StrictRequest):
+    """這把 key 能不能管理 Application。下一次 `tools/list` 就生效。"""
+
+    manage_applications: bool
 
 
 class SetMcpKeyAgentsRequest(StrictRequest):
@@ -365,6 +374,7 @@ class McpKeyResponse(BaseModel):
     name: str
     key_prefix: str
     agent_ids: list[str]
+    manage_applications: bool = False
     created_at: datetime
     last_used_at: datetime | None = None
     revoked_at: datetime | None = None
@@ -996,8 +1006,30 @@ class ApplicationResponse(BaseModel):
     schedule: "ApplicationScheduleResponse | None" = None
     #: 刪除已登記，平台正在收資源。
     deleting: bool
+    #: AI 送來、還在等人處理的刪除申請。沒有是 null。
+    delete_request: "DeleteRequestResponse | None" = None
     created_at: datetime
     updated_at: datetime
+
+
+class DeleteRequestResponse(BaseModel):
+    """AI（MCP）申請刪除 Application。`PENDING` 過了 `expires_at` 就算 `EXPIRED`。"""
+
+    request_id: str
+    application_id: str
+    application_name: str
+    status: DeleteRequestStatus
+    reason: str | None
+    #: 誰申請的，例 `mcp:Claude Code`。
+    requested_by: str
+    created_at: datetime
+    expires_at: datetime
+    decided_at: datetime | None
+    decided_by: str | None
+
+
+class DeleteRequestListResponse(BaseModel):
+    items: list[DeleteRequestResponse]
 
 
 class ApplicationScheduleResponse(BaseModel):

@@ -99,6 +99,16 @@ class JobRunTrigger(StrEnum):
     RERUN = "RERUN"
 
 
+class DeleteRequestStatus(StrEnum):
+    """AI 申請刪除 Application（specs/mcp.md〈管理 Application〉）。人同意才真的刪。"""
+
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    #: 24 小時沒人處理。
+    EXPIRED = "EXPIRED"
+
+
 class DeploymentStatus(StrEnum):
     """一次部署（specs/application.md）。
 

@@ -41,7 +41,7 @@ docker compose exec -T app python -m apps.api.migrations
 | `egress_calls` | 一次外部 HTTP 或寄信（含被擋） | `kind` ∈ HTTP / EMAIL；`path` 不含 query；索引 `(agent_id, created_at DESC)`、`(run_id)` 給上限計數 |
 | `agent_llm_credentials` | Agent 的 LLM 金鑰 | Fernet `ciphertext` + `last_four` + `base_url` + `default_model` |
 | `agent_api_keys` | 下游 REST key | `key_hash`（SHA-256，唯一）+ `key_prefix`；`revoked_at` 軟撤銷 |
-| `mcp_keys` / `mcp_key_agents` | MCP key / 勾選 | 同上存雜湊；勾選 `(mcp_key_id, agent_id)`，改勾選 = 同交易刪光再插入 |
+| `mcp_keys` / `mcp_key_agents` | MCP key / 勾選 | 同上存雜湊；勾選 `(mcp_key_id, agent_id)`，改勾選 = 同交易刪光再插入；`manage_applications` 開了才有管理 Application 的工具 |
 | `agent_containers` | 常駐容器 | `status` ∈ STARTING / READY / UNHEALTHY / STOPPED / FAILED；`inflight_runs`；`restart_window_started_at` + `restarts_in_window`（FAILED 且 ≥ 3 = 已放棄）；`last_died_at` / `last_death_reason`。k3s 模式一列 = 一組容器（0 到 `K3S_MAX_REPLICAS` 個 Pod，KEDA 決定），`container_id` 是那組的名字，`inflight_runs` 不用來擋容量 |
 | `agent_settings` | 設定 | `config jsonb`，明文 |
 | `agent_secrets` | 機密 | `(agent_id, name)`，Fernet |
@@ -52,6 +52,7 @@ docker compose exec -T app python -m apps.api.migrations
 | `application_deployments` | 一次部署 | `status` ∈ PENDING / IN_PROGRESS / SUCCEEDED / FAILED / SUPERSEDED；同 Application 同時最多一筆 IN_PROGRESS（worker 保證）；partial unique `(application_id, idempotency_key)`；`request_hash` 判斷同 key 是否同內容；`requested_image` 呼叫端原本送的（可能是 tag）；`mcp_check` MCP 檢查通過的摘要（`type = mcp`，其他是 NULL） |
 | `registry_credentials` | 一個 registry 主機的唯讀憑證 | `host` 唯一（`docker.io` 已正規化）；`ciphertext` 用 `ZENTRA_APPS_SECRET_KEY`（不是 `ZENTRA_SECRET_KEY`）加密；`last_four` 給畫面 |
 | `application_runs` | 排程工作的一次執行 | `status` ∈ PENDING / RUNNING / SUCCEEDED / FAILED；`trigger` ∈ SCHEDULE / MANUAL / RERUN；`job_name`（k3s Job）唯一；`log_tail` 最後 64 KB；每 Application 留 100 筆；跟著 Application `CASCADE` |
+| `application_delete_requests` | AI（MCP）申請刪除 Application | `status` ∈ PENDING / APPROVED / REJECTED / EXPIRED；一個 Application 同時只有一筆 PENDING（部分唯一索引）；`expires_at` = 建立 + 24 小時，過期的 PENDING 在讀寫時收成 EXPIRED；跟著 Application `CASCADE` |
 | `application_secrets` | Application 的機密 | PK `(application_id, name)`，跟著 Application `CASCADE`；`ciphertext` 用 `ZENTRA_APPS_SECRET_KEY` 加密；spec 只存名稱 |
 
 Fernet 密文（`agent_secrets`、`agent_llm_credentials`）用 `ZENTRA_SECRET_KEY`，`registry_credentials`、`application_secrets` 用 `ZENTRA_APPS_SECRET_KEY`（舊名 `ZENTRA_REGISTRY_SECRET_KEY`），換掉就全部解不開；key 類只存雜湊。worker 只拿得到後者（compose 對 worker 清空前者與 LLM 金鑰）。

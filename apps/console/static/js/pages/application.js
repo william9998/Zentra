@@ -3,6 +3,7 @@
 
 import { ApiError, clientError, getApplication, isJobApp, isWorkerApp } from '../api.js';
 import { onLeave } from '../components/app-common.js';
+import { mount as mountDeleteRequests } from '../components/app-delete-requests-card.js';
 import { mount as mountDeploy } from '../components/app-deploy-card.js';
 import { mount as mountRuns } from '../components/app-runs-card.js';
 import { mount as mountRuntime } from '../components/app-runtime-card.js';
@@ -27,6 +28,7 @@ const PAGE = `
         <div class="meta-item"><span class="meta-label">類型</span><span class="meta-value" data-type></span></div>
       </div>
     </section>
+    <div data-delete-request></div>
     <div data-deploy></div>
     <div data-runs></div>
     <div data-runtime></div>
@@ -146,7 +148,12 @@ async function main() {
     app,
     onSaved: (next) => { app = next; secrets.refresh(); },
   });
-  parts.push(deploy, runtime, secrets, settings);
+  // AI 申請刪除這個 Application 時才出現。同意了就回清單（這頁的東西正在被收掉）。
+  const deleteRequest = mountDeleteRequests(q('[data-delete-request]'), {
+    appName: name,
+    onDecided: (approved) => { if (approved) location.assign('/console/applications'); },
+  });
+  parts.push(deploy, runtime, secrets, settings, deleteRequest);
   if (runs) parts.push(runs);
 }
 

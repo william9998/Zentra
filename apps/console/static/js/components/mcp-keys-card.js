@@ -6,11 +6,13 @@
 //    那組 Agent 的 entrypoint 就是對端 LLM 看到的 tools。
 // 2. **明文只出現一次**，同 api-keys-card：發完之後必須自己關掉那個區塊。
 // 3. **勾選立刻生效**（下一次 tools/list 就是新的）；撤銷是軟的，已撤銷的 key 灰掉、不能再改勾選。
+// 4. **管理 Application 是另一個開關**（specs/mcp.md〈管理 Application〉）：開了這把 key 多出部署、
+//    回滾等工具；刪除只能申請，要人在 Applications 頁同意。
 //
 // 屬性名一律 `data-mcp-*`，id 一律 `mcp-*`。Agent 名稱來自 API，全部走 textContent。
 
 import {
-  ApiError, issueMcpKey, listAgents, listMcpKeys, revokeMcpKey, setMcpKeyAgents,
+  ApiError, issueMcpKey, listAgents, listMcpKeys, revokeMcpKey, setMcpKeyAgents, setMcpKeyPermissions,
 } from '../api.js';
 import { createCopyButton, createErrorBox, el, formatDateTime } from '../dom.js';
 
@@ -33,6 +35,16 @@ const FRAME = `
       <div class="field" role="group" aria-labelledby="mcp-pick-label">
         <span id="mcp-pick-label">開放的 Agent</span>
         <div data-mcp-pick></div>
+      </div>
+      <div class="field">
+        <label class="mcp-agent-option">
+          <input type="checkbox" id="mcp-manage" aria-describedby="mcp-manage-hint">
+          <span>可以管理 Application</span>
+        </label>
+        <p class="field-hint" id="mcp-manage-hint">
+          開了，AI 可以查狀態與 log、建立、改設定、部署、回滾、跑排程工作。刪除只能申請，要你在 Applications 頁按同意；機密的值讀不到也改不了。
+          這把 key 就等於能動你的服務，只給信任的 AI。
+        </p>
       </div>
       <div class="form-actions">
         <button type="submit" class="btn-primary" data-mcp-issue disabled>發一把新的 key</button>
@@ -200,6 +212,23 @@ export function mount(root, props = {}) {
     }
   };
 
+  const toggleManage = async (row, button) => {
+    const next = !row.manageApplications;
+    if (next && !window.confirm('開放「' + row.name + '」管理 Application？拿到這把 key 的 AI 就能部署、回滾你的服務（刪除仍要你同意）。')) {
+      return;
+    }
+    button.disabled = true;
+    clearError();
+    try {
+      replaceRow(await setMcpKeyPermissions(row.keyId, next));
+      render();
+      say('「' + row.name + '」' + (next ? '可以' : '不能') + '管理 Application 了。');
+    } catch (error) {
+      button.disabled = false;
+      guard(error);
+    }
+  };
+
   const rowNode = (row) => {
     const revoked = Boolean(row.revokedAt);
     const node = el('div', 'mcp-key-row' + (revoked ? ' data-row--muted' : ''));
@@ -227,6 +256,11 @@ export function mount(root, props = {}) {
         render();
       });
       actions.append(edit);
+      const manage = el('button', 'btn-ghost btn-sm', row.manageApplications ? '關閉管理 Application' : '開放管理 Application');
+      manage.type = 'button';
+      manage.dataset.mcpManage = row.keyId;
+      manage.addEventListener('click', () => toggleManage(row, manage));
+      actions.append(manage);
       const revoke = el('button', 'btn-ghost btn-sm', '撤銷');
       revoke.type = 'button';
       revoke.addEventListener('click', () => openConfirm(row));
@@ -244,9 +278,12 @@ export function mount(root, props = {}) {
       node.append(save);
     } else {
       node.append(el('p', 'mcp-key-agents', row.agentIds.length === 0
-        ? '沒有勾選任何 Agent（tools 清單是空的）'
+        ? '沒有勾選任何 Agent'
         : '開放 ' + row.agentIds.length + ' 個 Agent：' + row.agentIds.map(nameOf).join('、')));
     }
+    node.append(el('p', 'mcp-key-agents', row.manageApplications
+      ? '可以管理 Application（部署、回滾…；刪除只能申請）'
+      : '不能管理 Application'));
     return node;
   };
 
@@ -289,8 +326,10 @@ export function mount(root, props = {}) {
     busy = true;
     syncForm();
     try {
-      const issued = await issueMcpKey(nameInput.value.trim(), issuePicker.selected());
+      const manage = root.querySelector('#mcp-manage');
+      const issued = await issueMcpKey(nameInput.value.trim(), issuePicker.selected(), manage.checked);
       nameInput.value = '';
+      manage.checked = false;
       busy = false;
       syncForm();
       rows = [issued].concat(rows);

@@ -17,10 +17,15 @@ from typing import Any
 import asyncpg
 
 from apps.api.config import get_settings
-from apps.api.enums import ApplicationType, DeploymentStatus, ErrorCode, JobRunStatus, JobRunTrigger
+from apps.api.enums import (
+    ApplicationType, DeleteRequestStatus, DeploymentStatus, ErrorCode, JobRunStatus, JobRunTrigger,
+)
 from apps.api.errors import ZentraError, not_found
 from apps.api.ids import uuid7
-from apps.api.rows import Application, ApplicationDeployment, ApplicationRevision, ApplicationRun, ApplicationSecret
+from apps.api.rows import (
+    Application, ApplicationDeleteRequest, ApplicationDeployment, ApplicationRevision, ApplicationRun,
+    ApplicationSecret,
+)
 from apps.api.schemas import (
     APPLICATION_MAX_SECRETS,
     APPLICATION_SECRET_NAME_PATTERN,
@@ -34,6 +39,7 @@ from apps.api.schemas import (
     ApplicationSpec,
     JobSpec,
     CreateApplicationRequest,
+    DeleteRequestResponse,
     DeploymentResponse,
     UpdateApplicationRequest,
     parse_image_ref,
@@ -209,7 +215,28 @@ async def application_view(conn: asyncpg.Connection, app: Application) -> Applic
         endpoint=endpoint_url(app.name, live.spec) if live is not None else None,
         live_revision=revision_view(live) if live is not None else None,
         latest_deployment=latest, schedule=schedule_view(app, live), deleting=app.deleting_at is not None,
+        delete_request=await pending_delete_request_view(conn, app),
         created_at=app.created_at, updated_at=app.updated_at)
+
+
+# ── 刪除申請（AI 只能申請，人同意才刪；流程在 services/app_delete_requests.py）──────
+
+
+def delete_request_view(row: ApplicationDeleteRequest, app_name: str) -> DeleteRequestResponse:
+    status = DeleteRequestStatus(row.status)
+    if status is DeleteRequestStatus.PENDING and row.expires_at <= datetime.now(UTC):
+        status = DeleteRequestStatus.EXPIRED  # 還沒被收成 EXPIRED，但已經不能同意了
+    return DeleteRequestResponse(
+        request_id=str(row.id), application_id=str(row.application_id), application_name=app_name,
+        status=status, reason=row.reason, requested_by=row.requested_by, created_at=row.created_at,
+        expires_at=row.expires_at, decided_at=row.decided_at, decided_by=row.decided_by)
+
+
+async def pending_delete_request_view(conn: asyncpg.Connection, app: Application) -> DeleteRequestResponse | None:
+    rec = await conn.fetchrow(
+        f"SELECT {ApplicationDeleteRequest.returning()} FROM application_delete_requests "
+        "WHERE application_id = $1 AND status = 'PENDING' AND expires_at > now()", app.id)
+    return delete_request_view(ApplicationDeleteRequest.from_row(rec), app.name) if rec else None
 
 
 def next_run_at(schedule: str | None, timezone: str | None, *, after: datetime | None = None) -> datetime | None:

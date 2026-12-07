@@ -74,17 +74,18 @@ async def _replace_agents(
         )
 
 
-async def issue(conn: asyncpg.Connection, name: str, agent_ids: list[str]) -> IssuedKey:
+async def issue(conn: asyncpg.Connection, name: str, agent_ids: list[str], *,
+                manage_applications: bool = False) -> IssuedKey:
     parsed = _parse_agent_ids(agent_ids)
     await _require_agents(conn, parsed)
     plaintext = KEY_PREFIX + secrets.token_urlsafe(_SECRET_BYTES)
     rec = await conn.fetchrow(
         f"""
-        INSERT INTO mcp_keys (id, name, key_hash, key_prefix, created_at)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO mcp_keys (id, name, key_hash, key_prefix, created_at, manage_applications)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING {McpKey.returning()}
         """,
-        uuid7(), name, hash_key(plaintext), _display_prefix(plaintext), datetime.now(UTC),
+        uuid7(), name, hash_key(plaintext), _display_prefix(plaintext), datetime.now(UTC), manage_applications,
     )
     row = McpKey.from_row(rec)
     await _replace_agents(conn, row.id, parsed)
@@ -141,6 +142,17 @@ async def set_agents(conn: asyncpg.Connection, row: McpKey, agent_ids: list[str]
     parsed = _parse_agent_ids(agent_ids)
     await _require_agents(conn, parsed)
     await _replace_agents(conn, row.id, parsed)
+
+
+async def set_permissions(conn: asyncpg.Connection, row: McpKey, *, manage_applications: bool) -> McpKey:
+    """開關「管理 Application」。下一次 `tools/list` 就生效。"""
+    if row.revoked_at is not None:
+        raise ZentraError(
+            ErrorCode.VERSION_CONFLICT, "this MCP key is revoked; its permissions can no longer change", 409)
+    rec = await conn.fetchrow(
+        f"UPDATE mcp_keys SET manage_applications = $2 WHERE id = $1 RETURNING {McpKey.returning()}",
+        row.id, manage_applications)
+    return McpKey.from_row(rec)
 
 
 async def revoke(conn: asyncpg.Connection, row: McpKey) -> McpKey:

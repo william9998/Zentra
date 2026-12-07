@@ -1241,6 +1241,25 @@ a.agent-card-hit:focus-visible::after,
   border-radius: var(--radius-lg);
 }
 
+/* AI 申請刪除、等人決定（app-delete-requests-card.js）。 */
+.card--attention {
+  border-color: var(--warning);
+}
+
+.dr-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.dr-reason {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .app-log {
   max-height: calc(var(--row-height) * 14);
   overflow: auto;

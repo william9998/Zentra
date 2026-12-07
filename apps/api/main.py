@@ -8,7 +8,9 @@ from apps.api import db
 from apps.api.config import get_settings
 from apps.api.errors import ZentraError, internal_error_handler, validation_error_handler, zentra_error_handler
 from apps.api.auth import AdminAuthMiddleware
-from apps.api.routers import agents, applications, internal, mcp_keys, registries, runs, session
+from apps.api.routers import (
+    agents, app_delete_requests, applications, internal, mcp_keys, registries, runs, session,
+)
 from apps.api.services import work
 from apps.api.mcp import mount_mcp
 from apps.api.portsplit import PortSplitMiddleware
@@ -52,6 +54,7 @@ app.include_router(agents.router)
 app.include_router(mcp_keys.router)
 app.include_router(applications.router)
 app.include_router(applications.deployments_router)
+app.include_router(app_delete_requests.router)
 app.include_router(registries.router)
 app.include_router(session.router)
 app.include_router(internal.router)
