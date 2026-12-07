@@ -6,7 +6,7 @@ import { ApiError, getAppLogs, getAppStatus } from '../api.js';
 import { createErrorBox, el, formatDateTime } from '../dom.js';
 
 const FRAME = `
-  <section class="card">
+  <section class="card" data-rt-status-card>
     <div class="card-header">
       <h2 class="card-title">執行狀況</h2>
       <button type="button" class="btn-ghost btn-sm" data-rt-status-refresh>重新整理</button>
@@ -122,12 +122,17 @@ export function mount(root, props = {}) {
     }
   };
 
+  // 排程工作沒有常駐的副本，只留 Log（看還在跑的那次的輸出）。
+  const logsOnly = props.logsOnly === true;
+  root.querySelector('[data-rt-status-card]').hidden = logsOnly;
+  if (logsOnly) logs.replaceChildren(el('p', 'empty-text', '按「讀取」看正在跑（或剛跑完、還沒收掉）的那次輸出。跑完的完整紀錄在上面的執行紀錄。'));
+
   statusButton.addEventListener('click', loadStatus);
   logsButton.addEventListener('click', loadLogs);
-  loadStatus();
+  if (!logsOnly) loadStatus();
 
   return {
-    refresh: loadStatus,
+    refresh: logsOnly ? () => {} : loadStatus,
     destroy() {
       statusButton.removeEventListener('click', loadStatus);
       logsButton.removeEventListener('click', loadLogs);

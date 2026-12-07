@@ -29,6 +29,8 @@ K3S_SNAPSHOT_TASK_NAME = "zentra.container.k3s_snapshot"
 # Application（specs/application.md）：部署與刪除都要連 k3s、會等很久，走 q.build。
 APP_DEPLOY_TASK_NAME = "zentra.app.deploy"
 APP_TEARDOWN_TASK_NAME = "zentra.app.teardown"
+APP_RUN_TASK_NAME = "zentra.app.start_run"
+APP_SCHEDULE_TASK_NAME = "zentra.app.sync_schedule"
 #: 查 k3s 上的實況（狀態、log）。api 同步等結果，所以有逾時。
 APP_INSPECT_TASK_NAME = "zentra.app.inspect"
 
@@ -43,6 +45,8 @@ _producer.conf.task_routes = {
     APP_DEPLOY_TASK_NAME: {"queue": BUILD_QUEUE},
     APP_TEARDOWN_TASK_NAME: {"queue": BUILD_QUEUE},
     APP_INSPECT_TASK_NAME: {"queue": BUILD_QUEUE},
+    APP_RUN_TASK_NAME: {"queue": BUILD_QUEUE},
+    APP_SCHEDULE_TASK_NAME: {"queue": BUILD_QUEUE},
 }
 
 
@@ -114,6 +118,16 @@ def dispatch_agent_purge(payload: dict) -> str:
 def dispatch_app_deploy(deployment_id: str) -> str:
     """請 worker 執行一筆部署。重送沒關係：worker 只處理還是 PENDING 的。"""
     return _producer.send_task(APP_DEPLOY_TASK_NAME, args=[deployment_id]).id
+
+
+def dispatch_app_run(run_id: str) -> str:
+    """請 worker 把一筆手動 / 重跑的執行交給 k3s。重送沒關係：worker 只處理還是 PENDING 的。"""
+    return _producer.send_task(APP_RUN_TASK_NAME, args=[run_id]).id
+
+
+def dispatch_app_schedule(application_id: str) -> str:
+    """請 worker 讓 k3s 的排程跟上 DB（暫停 / 恢復）。"""
+    return _producer.send_task(APP_SCHEDULE_TASK_NAME, args=[application_id]).id
 
 
 def dispatch_app_teardown(application_id: str) -> str:

@@ -884,6 +884,19 @@ export const DEPLOYMENT_STATUS = Object.freeze({
   SUPERSEDED: 'SUPERSEDED',
 });
 
+/** 排程工作（跑完就結束，照排程或手動觸發）。和服務（常駐、有網址）走不同的畫面。 */
+export const JOB_APP_TYPES = Object.freeze(['cronjob', 'etl']);
+export const isJobApp = (type) => JOB_APP_TYPES.includes(type);
+
+/** 排程工作一次執行的狀態（和 Agent 的 Run 是不同的東西）。 */
+export const JOB_RUN_STATUS = Object.freeze({
+  PENDING: 'PENDING',
+  RUNNING: 'RUNNING',
+  SUCCEEDED: 'SUCCEEDED',
+  FAILED: 'FAILED',
+});
+export const isJobRunDone = (status) => status === JOB_RUN_STATUS.SUCCEEDED || status === JOB_RUN_STATUS.FAILED;
+
 export const isDeploymentDone = (status) => status === DEPLOYMENT_STATUS.SUCCEEDED
   || status === DEPLOYMENT_STATUS.FAILED || status === DEPLOYMENT_STATUS.SUPERSEDED;
 
@@ -971,6 +984,13 @@ function viewApplication(raw) {
     endpoint: raw.endpoint,
     liveRevision: viewRevision(raw.live_revision),
     latestDeployment: raw.latest_deployment ? viewDeployment(raw.latest_deployment) : null,
+    // 排程工作才有：看的是線上版本的排程。
+    schedule: raw.schedule ? {
+      schedule: raw.schedule.schedule,
+      timezone: raw.schedule.timezone,
+      paused: raw.schedule.paused === true,
+      nextRunAt: toDate(raw.schedule.next_run_at),
+    } : null,
     deleting: raw.deleting === true,
     createdAt: toDate(raw.created_at),
     updatedAt: toDate(raw.updated_at),
@@ -990,9 +1010,16 @@ export async function getApplication(ref) {
 
 /** values: { name, type, description, port, healthPath }。其餘 spec 欄位用預設，之後在詳細頁改。 */
 export async function createApplication(values) {
-  const spec = { port: values.port };
-  if (values.healthPath) spec.health_path = values.healthPath;
-  if (values.type === 'mcp' && values.mcpPath) spec.mcp_path = values.mcpPath;
+  let spec;
+  if (isJobApp(values.type)) {
+    // 排程工作沒有 port / 健康檢查 / 網址；排程留空 = 只能手動觸發。
+    spec = { job: { timezone: values.timezone || 'UTC' } };
+    if (values.schedule) spec.job.schedule = values.schedule;
+  } else {
+    spec = { port: values.port };
+    if (values.healthPath) spec.health_path = values.healthPath;
+    if (values.type === 'mcp' && values.mcpPath) spec.mcp_path = values.mcpPath;
+  }
   const body = { name: values.name, type: values.type, spec };
   if (values.description) body.description = values.description;
   return viewApplication(await req('/applications', jsonPost(body)));
@@ -1226,4 +1253,55 @@ export function subscribeRunEvents(runId, handlers = {}) {
   };
 
   return { close };
+}
+
+// ── 排程工作的執行（specs/application.md〈排程工作〉）──────────────────
+
+function viewJobRun(raw) {
+  return {
+    runId: raw.run_id,
+    revision: raw.revision,
+    trigger: raw.trigger,
+    status: raw.status,
+    rerunOf: raw.rerun_of,
+    jobName: raw.job_name,
+    actor: raw.actor,
+    scheduledAt: toDate(raw.scheduled_at),
+    createdAt: toDate(raw.created_at),
+    startedAt: toDate(raw.started_at),
+    finishedAt: toDate(raw.finished_at),
+    exitCode: raw.exit_code ?? null,
+    reason: raw.reason,
+    message: raw.message,
+    logTail: typeof raw.log_tail === 'string' ? raw.log_tail : null,
+    logTruncated: raw.log_truncated === true,
+  };
+}
+
+export async function listJobRuns(ref) {
+  const raw = await req(appPath(ref) + '/runs?limit=50');
+  return (raw && raw.items ? raw.items : []).map(viewJobRun);
+}
+
+/** 單筆，含 log 最後 64 KB。 */
+export async function getJobRun(ref, runId) {
+  return viewJobRun(await req(appPath(ref) + '/runs/' + encodeURIComponent(runId)));
+}
+
+/** 用現在線上的版本立刻跑一次。 */
+export async function startJobRun(ref) {
+  return viewJobRun(await req(appPath(ref) + '/runs', jsonPost({})));
+}
+
+/** 重跑某一筆（用現在線上的版本）。 */
+export async function rerunJobRun(ref, runId) {
+  return viewJobRun(await req(appPath(ref) + '/runs/' + encodeURIComponent(runId) + '/rerun', jsonPost({})));
+}
+
+export async function pauseSchedule(ref) {
+  return viewApplication(await req(appPath(ref) + '/pause', jsonPost({})));
+}
+
+export async function resumeSchedule(ref) {
+  return viewApplication(await req(appPath(ref) + '/resume', jsonPost({})));
 }

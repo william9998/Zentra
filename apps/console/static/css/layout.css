@@ -1226,6 +1226,20 @@ a.agent-card-hit:focus-visible::after,
 .data-row--pods { grid-template-columns: minmax(0, 2fr) minmax(0, 0.5fr) minmax(0, 1fr) minmax(0, 0.5fr) minmax(0, 1fr); }
 .data-row--registries { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 0.6fr) auto; }
 .data-row--app-secrets { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1fr) auto; }
+/* 執行紀錄：結果／觸發／版本／開始／花了／動作 */
+.data-row--runs {
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 0.5fr) minmax(0, 0.4fr) minmax(0, 1.2fr) minmax(0, 1.4fr) auto;
+}
+/* 成功那筆展開的詳細（失敗用 .error-box） */
+.detail-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  background: var(--surface-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+}
 
 .app-log {
   max-height: calc(var(--row-height) * 14);
@@ -1244,5 +1258,5 @@ a.agent-card-hit:focus-visible::after,
 
 @media (max-width: 768px) {
   .data-row--apps, .data-row--deploys, .data-row--revisions, .data-row--pods,
-  .data-row--registries, .data-row--app-secrets { grid-template-columns: minmax(0, 1fr); }
+  .data-row--registries, .data-row--app-secrets, .data-row--runs { grid-template-columns: minmax(0, 1fr); }
 }

@@ -8,6 +8,7 @@
 | Service | 叢集內的固定位址（:80 → 容器的 port） |
 | Ingress | 對外網址 `<name>.<domain>`（`expose = public` 才有） |
 | NetworkPolicy `app-<name>-egress` | 使用者允許的連出網段（有規則才有；namespace 預設全擋） |
+| CronJob（排程工作、有排程才有） | 照 `spec.job.schedule` 建 Job；手動 / 重跑直接建 Job `app-<name>-r-<id>` |
 | Secret `app-<name>-env-<部署 id>` | `spec.secrets` 的值（有引用才有）。每次部署一份、建了就不改（immutable） |
 
 ## MCP 檢查（`type = mcp`）
@@ -63,6 +64,15 @@ DEFAULT_MCP_PATH = "/mcp"
 MCP_CHECK_GRACE_SECONDS = 30
 #: 撿漏只碰「健康檢查過了這麼久還沒通過」的 Pod：部署中的新 Pod 留給 wait_rollout 判。
 MCP_RECONCILE_AFTER_SECONDS = MCP_CHECK_GRACE_SECONDS + 30
+#: 排程工作：Pod / Job 上標 `job`，和服務分開找。
+WORKLOAD_LABEL = "zentra.io/workload"
+#: 手動 / 重跑的 Job 帶這次執行的 id（排程觸發的沒有，由 worker 補登記）。
+RUN_LABEL = "zentra.io/run-id"
+STARTING_DEADLINE_SECONDS = 300
+JOB_TTL_SECONDS = 3600
+#: 每次執行存下來的 log：最後 64 KB（specs/application.md〈排程工作〉）。
+MAX_RUN_LOG_CHARS = 64 * 1024
+MAX_RUN_LOG_LINES = 20000
 #: 一次最多讀幾個 Pod 的 log、每個 Pod 最多回多少字。
 MAX_LOG_PODS = 10
 MAX_LOG_CHARS = 256 * 1024
@@ -146,6 +156,7 @@ class K3sAppsDriver:
         self.core = k8s.CoreV1Api(api_client)
         self.apps = k8s.AppsV1Api(api_client)
         self.net = k8s.NetworkingV1Api(api_client)
+        self.batch = k8s.BatchV1Api(api_client)
         self.namespace = namespace
         self.domain = domain
         self.ingress_class = ingress_class
@@ -158,31 +169,24 @@ class K3sAppsDriver:
     def _labels(self, target: AppTarget) -> dict[str, str]:
         return {MANAGED_LABEL: "true", APP_LABEL: target.name}
 
-    def render_deployment(self, target: AppTarget, *, timeout_seconds: int) -> dict[str, Any]:
-        """同一個 target 一定產生同一份 Pod 範本：退回舊版時 k3s 會直接沿用舊版那組 Pod。"""
+    _LOCKED_DOWN: dict[str, Any] = {
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        "runAsNonRoot": True,
+        "runAsUser": 65534,
+        "runAsGroup": 65534,
+        "capabilities": {"drop": ["ALL"]},
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+
+    def _app_container(self, target: AppTarget) -> dict[str, Any]:
+        """服務與排程工作共用的部分：image、env、機密、資源上限、安全基線。"""
         spec = target.spec
-        name = resource_name(target.name)
         limits = spec["resources"]
-        cpu_request = "50m"
-        locked_down = {
-            "allowPrivilegeEscalation": False,
-            "readOnlyRootFilesystem": True,
-            "runAsNonRoot": True,
-            "runAsUser": 65534,
-            "runAsGroup": 65534,
-            "capabilities": {"drop": ["ALL"]},
-            "seccompProfile": {"type": "RuntimeDefault"},
-        }
-        probe: dict[str, Any] = (
-            {"httpGet": {"path": spec["health_path"], "port": "http"}} if spec.get("health_path")
-            else {"tcpSocket": {"port": "http"}})
-        probe["timeoutSeconds"] = 3
-        probe_host, probe_port = self._probe
-        app = {
+        return {
             "name": APP_CONTAINER,
             "image": target.image_ref,
             "imagePullPolicy": "IfNotPresent",
-            "ports": [{"name": "http", "containerPort": spec["port"], "protocol": "TCP"}],
             "env": [{"name": k, "value": v} for k, v in sorted(spec.get("env", {}).items())] + [
                 {"name": k, "valueFrom": {"secretKeyRef": {
                     "name": env_secret_name(target.name, target.deployment_id), "key": k}}}
@@ -190,19 +194,14 @@ class K3sAppsDriver:
             "resources": {
                 "limits": {"cpu": limits["cpu"], "memory": limits["memory"]},
                 # 記憶體要多少就先保留多少，避免節點超賣後隨機被殺。
-                "requests": {"cpu": cpu_request, "memory": limits["memory"]},
+                "requests": {"cpu": "50m", "memory": limits["memory"]},
             },
-            "securityContext": locked_down,
-            # 啟動最多給 120 秒；之後每 10 秒一次，連續 3 次失敗就重啟容器。
-            "startupProbe": {**probe, "periodSeconds": 2, "failureThreshold": 60},
-            "readinessProbe": {**probe, "periodSeconds": 5, "failureThreshold": 3},
-            "livenessProbe": {**probe, "periodSeconds": 10, "failureThreshold": 3},
-            # 換版時舊容器先等 5 秒才收到 SIGTERM：入口要一兩秒才知道它下線了，
-            # 這段時間進來的請求還會送到它。實測不等的話換版那一刻會有 502。
-            # 用 k3s 內建的 sleep，不靠 image 裡有沒有 sleep 指令。
-            "lifecycle": {"preStop": {"sleep": {"seconds": 5}}},
+            "securityContext": self._LOCKED_DOWN,
             "volumeMounts": [{"name": "tmp", "mountPath": "/tmp"}],
         }
+
+    def _pod_spec(self, target: AppTarget, app: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        probe_host, probe_port = self._probe
         netguard = {
             "name": "netguard",
             "image": self._netguard_image,
@@ -213,7 +212,42 @@ class K3sAppsDriver:
                 "{ echo 'netguard: network isolation is not in effect' >&2; exit 1; }; sleep 0.5; done"
             )],
             "resources": {"limits": {"memory": "16Mi", "cpu": "100m"}, "requests": {"memory": "8Mi", "cpu": "10m"}},
-            "securityContext": locked_down,
+            "securityContext": self._LOCKED_DOWN,
+        }
+        return {
+            **extra,
+            "automountServiceAccountToken": False,
+            "enableServiceLinks": False,
+            "terminationGracePeriodSeconds": 30,
+            "securityContext": {
+                "runAsNonRoot": True, "runAsUser": 65534, "runAsGroup": 65534,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+            "initContainers": [netguard],
+            "containers": [app],
+            "imagePullSecrets": [{"name": target.pull_secret}] if target.pull_secret else [],
+            "volumes": [{"name": "tmp", "emptyDir": {"sizeLimit": "256Mi"}}],
+        }
+
+    def render_deployment(self, target: AppTarget, *, timeout_seconds: int) -> dict[str, Any]:
+        """同一個 target 一定產生同一份 Pod 範本：退回舊版時 k3s 會直接沿用舊版那組 Pod。"""
+        spec = target.spec
+        name = resource_name(target.name)
+        probe: dict[str, Any] = (
+            {"httpGet": {"path": spec["health_path"], "port": "http"}} if spec.get("health_path")
+            else {"tcpSocket": {"port": "http"}})
+        probe["timeoutSeconds"] = 3
+        app = {
+            **self._app_container(target),
+            "ports": [{"name": "http", "containerPort": spec["port"], "protocol": "TCP"}],
+            # 啟動最多給 120 秒；之後每 10 秒一次，連續 3 次失敗就重啟容器。
+            "startupProbe": {**probe, "periodSeconds": 2, "failureThreshold": 60},
+            "readinessProbe": {**probe, "periodSeconds": 5, "failureThreshold": 3},
+            "livenessProbe": {**probe, "periodSeconds": 10, "failureThreshold": 3},
+            # 換版時舊容器先等 5 秒才收到 SIGTERM：入口要一兩秒才知道它下線了，
+            # 這段時間進來的請求還會送到它。實測不等的話換版那一刻會有 502。
+            # 用 k3s 內建的 sleep，不靠 image 裡有沒有 sleep 指令。
+            "lifecycle": {"preStop": {"sleep": {"seconds": 5}}},
         }
         labels = self._labels(target)
         pod_labels = {**labels, DEPLOYMENT_LABEL: target.deployment_id}
@@ -235,23 +269,225 @@ class K3sAppsDriver:
                 "revisionHistoryLimit": 5,
                 "template": {
                     "metadata": {"labels": pod_labels, "annotations": pod_annotations},
-                    "spec": {
-                        **gates,
-                        "automountServiceAccountToken": False,
-                        "enableServiceLinks": False,
-                        "terminationGracePeriodSeconds": 30,
-                        "securityContext": {
-                            "runAsNonRoot": True, "runAsUser": 65534, "runAsGroup": 65534,
-                            "seccompProfile": {"type": "RuntimeDefault"},
-                        },
-                        "initContainers": [netguard],
-                        "containers": [app],
-                        "imagePullSecrets": [{"name": target.pull_secret}] if target.pull_secret else [],
-                        "volumes": [{"name": "tmp", "emptyDir": {"sizeLimit": "256Mi"}}],
-                    },
+                    "spec": self._pod_spec(target, app, **gates),
                 },
             },
         }
+
+    # ── 排程工作（cronjob / etl）────────────────────────────────────────
+
+    def render_job_spec(self, target: AppTarget, *, run_id: str | None = None) -> dict[str, Any]:
+        """一次執行的 Job 內容。排程（CronJob 的 jobTemplate）和手動（直接建 Job）共用。"""
+        job = target.spec.get("job") or {}
+        labels = {**self._labels(target), WORKLOAD_LABEL: "job", DEPLOYMENT_LABEL: target.deployment_id}
+        if run_id:
+            labels[RUN_LABEL] = run_id
+        return {
+            "metadata": {"labels": labels, "annotations": {REVISION_ANNOTATION: str(target.revision)}},
+            "spec": {
+                # 程式失敗再試幾次（每次一個新的 Pod）。
+                "backoffLimit": int(job.get("retries", 0)),
+                "activeDeadlineSeconds": int(job.get("timeout_seconds", 3600)),
+                # 平台記下結果後就刪 Job（`delete_job`）；這是 worker 停很久時的保險。
+                "ttlSecondsAfterFinished": JOB_TTL_SECONDS,
+                "template": {
+                    "metadata": {"labels": labels, "annotations": {REVISION_ANNOTATION: str(target.revision)}},
+                    "spec": self._pod_spec(target, self._app_container(target), restartPolicy="Never"),
+                },
+            },
+        }
+
+    def render_cronjob(self, target: AppTarget, *, paused: bool) -> dict[str, Any]:
+        job = target.spec.get("job") or {}
+        return {
+            "apiVersion": "batch/v1", "kind": "CronJob",
+            "metadata": {"name": resource_name(target.name), "namespace": self.namespace,
+                         "labels": {**self._labels(target), WORKLOAD_LABEL: "job"}},
+            "spec": {
+                "schedule": job["schedule"],
+                "timeZone": job.get("timezone") or "UTC",
+                "concurrencyPolicy": {"forbid": "Forbid", "allow": "Allow", "replace": "Replace"}[
+                    job.get("concurrency", "forbid")],
+                # 平台或 k3s 停機時錯過的排程：5 分鐘內恢復就補跑，超過就跳過（不會一次補一堆）。
+                "startingDeadlineSeconds": STARTING_DEADLINE_SECONDS,
+                "suspend": paused,
+                "successfulJobsHistoryLimit": 5,
+                "failedJobsHistoryLimit": 5,
+                "jobTemplate": self.render_job_spec(target),
+            },
+        }
+
+    def apply_job(self, target: AppTarget, *, paused: bool) -> None:
+        """排程工作「上線」= 換掉下次排程要用的版本，**不會**現在就跑。沒有排程就不留 CronJob（只能手動跑）。"""
+        name = resource_name(target.name)
+        try:
+            egress = self.render_egress(target, extra_deny=self._node_networks())
+            if egress is None:
+                self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
+            else:
+                self._upsert(egress, self.net.create_namespaced_network_policy,
+                             self.net.replace_namespaced_network_policy)
+            if (target.spec.get("job") or {}).get("schedule"):
+                self._upsert(self.render_cronjob(target, paused=paused), self.batch.create_namespaced_cron_job,
+                             self.batch.replace_namespaced_cron_job)
+            else:
+                self._delete(self.batch.delete_namespaced_cron_job, name)
+        except ApiException as exc:
+            raise RolloutFailed(f"k3s rejected the resources: {exc.status} {_reason(exc)}",
+                                stage="APPLY") from exc
+
+    def set_paused(self, app_name: str, paused: bool) -> bool:
+        """暫停 / 恢復排程。沒有 CronJob（沒排程或還沒上線）回 False。
+
+        恢復時**重建** CronJob，不是只把 suspend 改回 false：k3s 會把暫停期間錯過的最近一次
+        （在 startingDeadlineSeconds 內）立刻補跑（實測恢復後馬上多跑一次）。新建的 CronJob 沒有
+        「上次排程時間」，只從現在往後排。舊 CronJob 底下還在跑的 Job 留著（Orphan），照樣同步結果。
+        """
+        name = resource_name(app_name)
+        try:
+            current = self.batch.read_namespaced_cron_job(name, self.namespace)
+        except ApiException as exc:
+            if exc.status == 404:
+                return False
+            raise
+        if paused:
+            if not current.spec.suspend:
+                self.batch.patch_namespaced_cron_job(name, self.namespace, {"spec": {"suspend": True}})
+            return True
+        if not current.spec.suspend:
+            return True
+        body = self._api_client.sanitize_for_serialization(current)
+        body["metadata"] = {k: v for k, v in body["metadata"].items() if k in ("name", "namespace", "labels")}
+        body.pop("status", None)
+        body["spec"]["suspend"] = False
+        self.batch.delete_namespaced_cron_job(name, self.namespace, propagation_policy="Orphan")
+        for _ in range(20):  # 等舊的真的不見（有 finalizer 時要一點時間）
+            try:
+                self.batch.read_namespaced_cron_job(name, self.namespace)
+            except ApiException as exc:
+                if exc.status == 404:
+                    break
+                raise
+            time.sleep(0.25)
+        self.batch.create_namespaced_cron_job(self.namespace, body)
+        return True
+
+    def start_job(self, target: AppTarget, *, job_name: str, run_id: str) -> None:
+        """手動 / 重跑：直接建一個 Job。已經有了（worker 重送）就算成功。"""
+        body = self.render_job_spec(target, run_id=run_id)
+        body = {"apiVersion": "batch/v1", "kind": "Job",
+                "metadata": {**body["metadata"], "name": job_name, "namespace": self.namespace},
+                "spec": body["spec"]}
+        try:
+            self.batch.create_namespaced_job(self.namespace, body)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise RolloutFailed(f"k3s rejected the job: {exc.status} {_reason(exc)}", stage="APPLY") from exc
+
+    def jobs(self) -> list[dict[str, Any]]:
+        """namespace 裡所有排程工作的 Job，和它現在的結果（還在跑的 outcome 是 None）。"""
+        jobs = self.batch.list_namespaced_job(self.namespace, label_selector=f"{WORKLOAD_LABEL}=job").items
+        if not jobs:
+            return []
+        pods = self.core.list_namespaced_pod(self.namespace, label_selector=f"{WORKLOAD_LABEL}=job").items
+        by_job: dict[str, list] = {}
+        for pod in pods:
+            owner = (pod.metadata.labels or {}).get("batch.kubernetes.io/job-name") or \
+                (pod.metadata.labels or {}).get("job-name")
+            if owner:
+                by_job.setdefault(owner, []).append(pod)
+        out = []
+        for job in jobs:
+            labels = job.metadata.labels or {}
+            annotations = job.metadata.annotations or {}
+            revision = annotations.get(REVISION_ANNOTATION) or \
+                ((job.spec.template.metadata.annotations or {}).get(REVISION_ANNOTATION)
+                 if job.spec.template.metadata else None)
+            job_pods = sorted(by_job.get(job.metadata.name, []), key=lambda p: p.metadata.creation_timestamp)
+            out.append({
+                "name": job.metadata.name,
+                "app": labels.get(APP_LABEL),
+                "run_id": labels.get(RUN_LABEL),
+                "deployment_id": labels.get(DEPLOYMENT_LABEL),
+                "revision": int(revision) if revision and revision.isdigit() else None,
+                "scheduled_at": annotations.get("batch.kubernetes.io/cronjob-scheduled-timestamp"),
+                "created_at": job.metadata.creation_timestamp,
+                "started_at": job.status.start_time,
+                "finished_at": job.status.completion_time,
+                "outcome": self._job_outcome(job, job_pods),
+                "pods": [p.metadata.name for p in job_pods],
+            })
+        return out
+
+    @staticmethod
+    def _job_outcome(job, pods: list) -> dict[str, Any] | None:
+        """結果：{status, exit_code, reason, message}。還在跑 → None。
+        拉不到 image、容器設定錯這種不會自己好的，直接當失敗（不然要等到 timeout）。"""
+        last = pods[-1] if pods else None
+        app_status = None
+        if last is not None:
+            app_status = next((c for c in last.status.container_statuses or [] if c.name == APP_CONTAINER), None)
+        terminated = app_status.state.terminated if app_status and app_status.state else None
+        if terminated is None and app_status and app_status.last_state:
+            terminated = app_status.last_state.terminated
+        exit_code = terminated.exit_code if terminated else None
+        container_reason = terminated.reason if terminated else None
+        for condition in job.status.conditions or []:
+            if condition.status != "True":
+                continue
+            if condition.type == "Complete":
+                return {"status": "SUCCEEDED", "exit_code": exit_code if exit_code is not None else 0,
+                        "reason": None, "message": None}
+            if condition.type == "Failed":
+                if condition.reason == "DeadlineExceeded":
+                    limit = job.spec.active_deadline_seconds
+                    return {"status": "FAILED", "exit_code": exit_code, "reason": "DeadlineExceeded",
+                            "message": f"ran longer than timeout_seconds ({limit}) and was stopped"}
+                reason = container_reason or condition.reason or "Failed"
+                message = ("the container ran out of memory (raise spec.resources.memory)"
+                           if reason == "OOMKilled" else
+                           f"exited with code {exit_code}" if exit_code is not None else condition.message)
+                return {"status": "FAILED", "exit_code": exit_code, "reason": reason, "message": message}
+        if last is not None:
+            for status in last.status.init_container_statuses or []:
+                done = status.state.terminated if status.state else None
+                if status.name == "netguard" and done is not None and done.exit_code != 0:
+                    return {"status": "FAILED", "exit_code": None, "reason": "NetworkIsolation",
+                            "message": "network isolation could not be confirmed, so the job was not started"}
+            waiting = app_status.state.waiting if app_status and app_status.state else None
+            if waiting is not None and waiting.reason in _FATAL_WAITING:
+                return {"status": "FAILED", "exit_code": None, "reason": waiting.reason,
+                        "message": f"{_FATAL_WAITING[waiting.reason]}: {(waiting.message or '')[:300]}"}
+        return None
+
+    def job_log(self, pod_names: list[str]) -> tuple[str, bool]:
+        """最後一個 Pod（重試時是最後一次）的 log 最後 `MAX_RUN_LOG_CHARS` 字。回 (log, 是否被截斷)。"""
+        for pod_name in reversed(pod_names):
+            try:
+                text = self.core.read_namespaced_pod_log(
+                    pod_name, self.namespace, container=APP_CONTAINER, tail_lines=MAX_RUN_LOG_LINES) or ""
+            except ApiException:
+                continue
+            if text.startswith("unable to retrieve"):
+                continue
+            truncated = len(text) > MAX_RUN_LOG_CHARS or text.count("\n") >= MAX_RUN_LOG_LINES
+            return text[-MAX_RUN_LOG_CHARS:], truncated
+        return "", False
+
+    def delete_job(self, job_name: str) -> None:
+        try:
+            self.batch.delete_namespaced_job(job_name, self.namespace, propagation_policy="Background")
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    def active_job_deployments(self, app_name: str) -> set[str]:
+        """這個 app 還在跑的 Job 用的是哪幾次部署的機密快照（清快照時要留著）。"""
+        jobs = self.batch.list_namespaced_job(
+            self.namespace, label_selector=f"{APP_LABEL}={app_name},{WORKLOAD_LABEL}=job").items
+        return {(j.metadata.labels or {}).get(DEPLOYMENT_LABEL) for j in jobs
+                if not j.status.completion_time and not any(
+                    c.type == "Failed" and c.status == "True" for c in j.status.conditions or [])} - {None}
 
     def render_service(self, target: AppTarget) -> dict[str, Any]:
         return {
@@ -378,7 +614,10 @@ class K3sAppsDriver:
                                     stage="APPLY") from exc
 
     def prune_env_secrets(self, app_name: str, keep: set[str]) -> None:
-        """刪掉這個 Application 用不到的機密快照（`keep` = 要留的部署 id）。失敗只記 log，下次再刪。"""
+        """刪掉這個 Application 用不到的機密快照（`keep` = 要留的部署 id；含 `*` = 這次全部留著）。
+        失敗只記 log，下次再刪。"""
+        if "*" in keep:
+            return
         try:
             items = self.core.list_namespaced_secret(
                 self.namespace, label_selector=f"{APP_LABEL}={app_name},{KIND_LABEL}=env").items
@@ -726,6 +965,9 @@ class K3sAppsDriver:
         except ApiException as exc:
             if exc.status != 404:
                 raise
+        self._delete(self.batch.delete_namespaced_cron_job, name)
+        for job in self.batch.list_namespaced_job(self.namespace, label_selector=f"{APP_LABEL}={app_name}").items:
+            self.delete_job(job.metadata.name)
         self._delete(self.net.delete_namespaced_network_policy, f"{name}-egress")
         self.prune_env_secrets(app_name, keep=set())
 

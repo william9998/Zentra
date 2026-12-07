@@ -305,7 +305,7 @@ class Application(RowMixin):
     TABLE: ClassVar[str] = "applications"
     COLUMNS: ClassVar[tuple[str, ...]] = (
         "id", "name", "type", "description", "spec", "live_revision_id",
-        "deleting_at", "created_at", "updated_at",
+        "deleting_at", "created_at", "updated_at", "schedule_paused_at",
     )
     id: uuid.UUID
     name: str
@@ -316,6 +316,8 @@ class Application(RowMixin):
     deleting_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    #: 排程工作暫停排程的時間；null = 沒暫停。手動執行不受影響。
+    schedule_paused_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,9 +388,41 @@ class ApplicationSecret(RowMixin):
     updated_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class ApplicationRun(RowMixin):
+    """排程工作的一次執行。k3s 的 Job 跑完會被收掉，這裡是長期紀錄（含 log 尾巴）。"""
+
+    TABLE: ClassVar[str] = "application_runs"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "application_id", "revision_id", "deployment_id", "trigger", "status", "rerun_of",
+        "job_name", "actor", "idempotency_key", "scheduled_at", "created_at", "started_at", "finished_at",
+        "exit_code", "reason", "message", "log_tail", "log_truncated",
+    )
+    id: uuid.UUID
+    application_id: uuid.UUID
+    revision_id: uuid.UUID | None
+    deployment_id: uuid.UUID | None
+    trigger: str
+    status: str
+    rerun_of: uuid.UUID | None
+    job_name: str
+    actor: str | None
+    idempotency_key: str | None
+    scheduled_at: datetime | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    exit_code: int | None
+    reason: str | None
+    message: str | None
+    log_tail: str | None
+    log_truncated: bool
+
+
 ALL_ROWS: tuple[type[RowMixin], ...] = (
     Agent, AgentVersion, Run, RunEvent, LlmCall, AgentLlmCredential,
     AgentContainer, AgentApiKey, AgentSettings, AgentSecret,
     AgentEgressRule, AgentEmailSender, EgressCall,
     Application, ApplicationRevision, ApplicationDeployment, RegistryCredential, ApplicationSecret,
+    ApplicationRun,
 )

@@ -22,7 +22,7 @@ const FRAME = `
         <input type="text" id="deploy-image" autocomplete="off" spellcheck="false"
                placeholder="ghcr.io/me/app:v1 或 …@sha256:…" aria-describedby="deploy-image-hint">
         <p class="field-hint" id="deploy-image-hint">
-          tag 或 digest 都可以；平台當下把 tag 換成 digest 記下來。新版本通過健康檢查才換上，失敗就留在原本的版本。
+          tag 或 digest 都可以；平台當下把 tag 換成 digest 記下來。<span data-deploy-mode-hint>新版本通過健康檢查才換上，失敗就留在原本的版本。</span>
         </p>
       </div>
       <div class="form-actions">
@@ -38,7 +38,7 @@ const FRAME = `
       <h2 class="card-title">版本</h2>
       <button type="button" class="btn-secondary btn-sm" data-rollback-prev>回到上一版</button>
     </div>
-    <p class="field-hint">每個版本 = 一個 image digest + 當時的設定，不會再變。回到某一版就是用它再部署一次（一樣先起來才換）；機密用現在的值。</p>
+    <p class="field-hint">每個版本 = 一個 image digest + 當時的設定，不會再變。回到某一版就是用它再部署一次（<span data-rev-mode-hint>一樣先起來才換</span>）；機密用現在的值。</p>
     <div data-rev-error hidden></div>
     <div class="data-list" data-rev-list></div>
   </section>
@@ -51,6 +51,11 @@ export function mount(root, props = {}) {
   const form = root.querySelector('[data-deploy-form]');
   const imageInput = root.querySelector('#deploy-image');
   const submit = root.querySelector('[data-deploy-submit]');
+  if (props.isJob) {
+    root.querySelector('[data-deploy-mode-hint]').textContent =
+      '部署只是換掉下次執行要用的版本，不會現在就跑（要驗證就到下面按「立刻跑一次」）。';
+    root.querySelector('[data-rev-mode-hint]').textContent = '下一次執行起用那一版，不會現在就跑';
+  }
   const deployError = root.querySelector('[data-deploy-error]');
   const deployList = root.querySelector('[data-deploy-list]');
   const revError = root.querySelector('[data-rev-error]');
