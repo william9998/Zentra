@@ -1352,3 +1352,70 @@ export async function pauseSchedule(ref) {
 export async function resumeSchedule(ref) {
   return viewApplication(await req(appPath(ref) + '/resume', jsonPost({})));
 }
+
+// ---- 限定權限的 token 與操作紀錄（specs/api.md〈認證〉〈操作紀錄〉）----
+
+function viewAccessToken(raw) {
+  return {
+    tokenId: raw.token_id,
+    name: raw.name,
+    role: raw.role,
+    applications: Array.isArray(raw.applications) ? raw.applications : null,
+    tokenPrefix: raw.token_prefix,
+    state: raw.state,
+    createdBy: raw.created_by,
+    createdAt: toDate(raw.created_at),
+    expiresAt: toDate(raw.expires_at),
+    lastUsedAt: toDate(raw.last_used_at),
+    revokedAt: toDate(raw.revoked_at),
+  };
+}
+
+/** GET /v1/access-tokens —— 含已撤銷、已過期的；沒有 token 本身。 */
+export async function listAccessTokens() {
+  const raw = await req('/access-tokens');
+  return (raw.items || []).map(viewAccessToken);
+}
+
+/** POST /v1/access-tokens —— `plaintext` 只有這一次拿得到。 */
+export async function createAccessToken({ name, role, applications, expiresInDays }) {
+  const body = { name, role };
+  if (applications && applications.length > 0) body.applications = applications;
+  if (expiresInDays) body.expires_in_days = expiresInDays;
+  const raw = await req('/access-tokens', jsonPost(body));
+  return Object.assign(viewAccessToken(raw), { plaintext: raw.token });
+}
+
+/** DELETE /v1/access-tokens/{id} —— 立即失效，冪等。 */
+export async function revokeAccessToken(tokenId) {
+  return viewAccessToken(await req('/access-tokens/' + encodeURIComponent(tokenId), { method: 'DELETE' }));
+}
+
+function viewAuditEvent(raw) {
+  return {
+    eventId: raw.event_id,
+    createdAt: toDate(raw.created_at),
+    source: raw.source,
+    actor: raw.actor,
+    action: raw.action,
+    method: raw.method,
+    path: raw.path,
+    applicationName: raw.application_name,
+    statusCode: raw.status_code,
+    outcome: raw.outcome,
+    errorCode: raw.error_code,
+  };
+}
+
+/** GET /v1/audit —— 新的在前，90 天內。空的篩選條件不送。 */
+export async function listAuditEvents(query = {}) {
+  const params = new URLSearchParams();
+  const set = (key, value) => { if (value) params.set(key, value); };
+  set('limit', query.limit || 50);
+  set('cursor', query.cursor);
+  set('application', query.application);
+  set('actor', query.actor);
+  set('outcome', query.outcome);
+  set('source', query.source);
+  return viewPage(await req('/audit?' + params.toString()), viewAuditEvent);
+}

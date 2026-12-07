@@ -1,27 +1,25 @@
-"""`/v1` 的管理者認證（specs/api.md §認證）。
+"""`/v1` 的認證、權限與操作紀錄（specs/api.md〈認證〉〈操作紀錄〉）。
 
-一把管理者 token（`ZENTRA_ADMIN_TOKEN`，只放在 app 的環境變數裡）。兩種帶法：
+## 誰在呼叫（principal）
 
-- 程式（CI、CLI、外部 AI）：`Authorization: Bearer <token>`
-- Console：`POST /v1/session` 用 token 換一個 HttpOnly cookie，之後同源請求自動帶上
+- 管理者 token（`ZENTRA_ADMIN_TOKEN`，只放在 app 的環境變數）：`Authorization: Bearer <token>` → `admin-token`。
+- Console：`POST /v1/session` 用管理者 token 換一個 HttpOnly cookie → `console`。cookie 放的是 HMAC，
+  外洩換不回 token，換掉 token 所有 cookie 一起失效。
+- 限定權限的 token（`zt_…`，`services/access_tokens.py`）：`Bearer zt_…` → `token:<名稱>`。
+  權限 read / deploy 只碰得到 Application 的路由（`_ROUTES`），admin 等於管理者 token。可限定 Application 名單。
+- 沒設管理者 token：`/v1` 全開（`anonymous`，啟動時 log 警告）。帶了 `zt_…` 照樣檢查，不會因為平台沒設 token 就放大權限。
 
-cookie 裡放的不是 token 本身，是用 token 算出來的 HMAC：外洩的 cookie 換不回 token，
-換掉 token 就讓所有 cookie 一起失效。
+新加的路由**預設只有 admin 能用**：沒列在 `_ROUTES` 的都要 admin，不需要每條路由記得加 dependency。
 
-## 哪些路徑不需要
+## 不需要認證的路徑
 
-給「下游呼叫 Agent 的程式」用的路徑照舊（它們用的是 Agent 自己的 `zk_live_…` key，
-放在同一個 `Authorization` header —— 所以這些路徑不能再要求管理者 token）：
+給「下游呼叫 Agent 的程式」用的路徑（它們用 Agent 自己的 `zk_live_…` key，放在同一個 `Authorization`
+header —— 所以這些路徑不能再要求管理者 token）與登入本身，見 `_PUBLIC_ROUTES`。
 
-- `POST /v1/agents/{id}/runs`、`POST /v1/agents/{id}/runs:invoke`
-- `GET /v1/runs/{run_id}`、`GET /v1/runs/{run_id}/events`
-- `GET /v1/agents/{id}/openapi.json`
-- `/v1/session`（登入本身）
+## 操作紀錄
 
-## 沒設 token
-
-維持舊行為：`/v1` 全開，啟動時 log 警告。新加的路由**預設受保護**（middleware 是白名單制），
-不需要每條路由記得加 dependency。
+REST 的每個修改動作（非 GET）與被擋下（401 / 403）的請求，回應送出後寫一筆 `audit_events`。
+沒帶任何憑證的 401 不記（掃描器會把紀錄灌爆）。MCP 管理工具的修改在 `mcp_app_tools.py` 記。
 """
 
 from __future__ import annotations
@@ -31,6 +29,13 @@ import hmac
 import json
 import logging
 import re
+import uuid
+from dataclasses import dataclass
+
+from apps.api import db
+from apps.api.enums import AccessTokenRole, AuditOutcome
+from apps.api.rows import AccessToken
+from apps.api.services import access_tokens, audit
 
 log = logging.getLogger(__name__)
 
@@ -47,11 +52,66 @@ _PUBLIC_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("*", re.compile(r"^/v1/session$")),
 )
 
-_UNAUTHENTICATED = json.dumps({"error": {
-    "code": "UNAUTHENTICATED", "message": "this endpoint needs the admin token: "
-    "send Authorization: Bearer <ZENTRA_ADMIN_TOKEN>, or sign in to the Console",
-    "run_id": None, "retryable": False, "details": {},
-}}).encode()
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_AUDIT_BODY_LIMIT = 64 * 1024
+
+READ, DEPLOY, ADMIN = AccessTokenRole.READ, AccessTokenRole.DEPLOY, AccessTokenRole.ADMIN
+_APP = r"/v1/applications/(?P<app>[^/]+)"
+
+
+@dataclass(frozen=True)
+class Route:
+    level: AccessTokenRole
+    action: str
+    app_ref: str | None = None
+    deployment_id: str | None = None
+
+
+#: (method, path, 需要的權限, 操作紀錄的名稱)。read / deploy 能用的只有這些；其他一律 admin。
+_ROUTES: tuple[tuple[str, re.Pattern[str], AccessTokenRole, str], ...] = tuple(
+    (method, re.compile(f"^{path}$"), level, action) for method, path, level, action in (
+        ("GET", r"/v1/applications", READ, "application.list"),
+        ("POST", r"/v1/applications", ADMIN, "application.create"),
+        ("GET", _APP, READ, "application.get"),
+        ("PATCH", _APP, DEPLOY, "application.update"),
+        ("DELETE", _APP, ADMIN, "application.delete"),
+        ("GET", _APP + r"/deployments", READ, "application.deployments"),
+        ("POST", _APP + r"/deployments", DEPLOY, "application.deploy"),
+        ("GET", _APP + r"/revisions", READ, "application.revisions"),
+        ("POST", _APP + r"/rollback", DEPLOY, "application.rollback"),
+        ("GET", _APP + r"/runs", READ, "application.runs"),
+        ("POST", _APP + r"/runs", DEPLOY, "application.run"),
+        ("GET", _APP + r"/runs/[^/]+", READ, "application.run.get"),
+        ("POST", _APP + r"/runs/[^/]+/rerun", DEPLOY, "application.rerun"),
+        ("POST", _APP + r"/pause", DEPLOY, "application.pause"),
+        ("POST", _APP + r"/resume", DEPLOY, "application.resume"),
+        ("GET", _APP + r"/secrets", READ, "application.secrets"),
+        ("PUT", _APP + r"/secrets/[^/]+", ADMIN, "application.secret.set"),
+        ("DELETE", _APP + r"/secrets/[^/]+", ADMIN, "application.secret.delete"),
+        ("GET", _APP + r"/status", READ, "application.status"),
+        ("GET", _APP + r"/logs", READ, "application.logs"),
+        ("GET", r"/v1/deployments/(?P<deployment>[^/]+)", READ, "deployment.get"),
+        ("POST", r"/v1/application-delete-requests/[^/]+/approve", ADMIN, "application.delete_request.approve"),
+        ("POST", r"/v1/application-delete-requests/[^/]+/reject", ADMIN, "application.delete_request.reject"),
+        ("POST", r"/v1/access-tokens", ADMIN, "access_token.create"),
+        ("DELETE", r"/v1/access-tokens/[^/]+", ADMIN, "access_token.revoke"),
+        ("POST", r"/v1/session", ADMIN, "console.sign_in"),
+        ("DELETE", r"/v1/session", ADMIN, "console.sign_out"),
+    )
+)
+
+_UUID_SEGMENT = re.compile(r"/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?=/|$)")
+
+
+def match_route(method: str, path: str) -> Route:
+    for allowed, pattern, level, action in _ROUTES:
+        if allowed == method:
+            found = pattern.match(path)
+            if found:
+                groups = found.groupdict()
+                return Route(level, action, app_ref=groups.get("app"), deployment_id=groups.get("deployment"))
+    # 沒列出的路由：只有 admin；紀錄名稱用「方法 + 路徑（id 換成 {id}）」。
+    return Route(ADMIN, f"{method} {_UUID_SEGMENT.sub('/{id}', path)}")
 
 
 def is_public(method: str, path: str) -> bool:
@@ -83,31 +143,87 @@ def _header(headers: list[tuple[bytes, bytes]], name: bytes) -> str:
     return ""
 
 
+def _bearer(headers: list[tuple[bytes, bytes]]) -> str:
+    scheme, _, presented = _header(headers, b"authorization").partition(" ")
+    return presented.strip() if scheme.lower() == "bearer" else ""
+
+
 def authenticated(headers: list[tuple[bytes, bytes]], admin_token: str) -> bool:
-    """這個請求有沒有帶對的管理者憑證。`admin_token` 空字串 = 沒啟用，一律 True。"""
+    """有沒有帶**管理者**憑證（管理者 token 或 Console cookie）。`admin_token` 空字串 = 沒啟用，一律 True。"""
     if not admin_token:
         return True
-    scheme, _, presented = _header(headers, b"authorization").partition(" ")
-    if scheme.lower() == "bearer" and presented and hmac.compare_digest(
-            presented.encode(), admin_token.encode()):
+    presented = _bearer(headers)
+    if presented and hmac.compare_digest(presented.encode(), admin_token.encode()):
         return True
     cookie = _cookie(headers, SESSION_COOKIE)
     return bool(cookie) and hmac.compare_digest(cookie.encode(), session_value(admin_token).encode())
 
 
-def actor(headers: list[tuple[bytes, bytes]], admin_token: str) -> str:
-    """寫進稽核欄位的「誰做的」。現在只有一把管理者 token，所以只分得出帶法。"""
-    if not admin_token:
-        return "anonymous"
-    scheme, _, presented = _header(headers, b"authorization").partition(" ")
-    if scheme.lower() == "bearer" and presented and hmac.compare_digest(
-            presented.encode(), admin_token.encode()):
-        return "admin-token"
-    return "console"
+@dataclass(frozen=True)
+class Principal:
+    """這個請求是誰。路由用 `actor_of(request)` 拿稽核欄位的名字。"""
+
+    actor: str
+    role: AccessTokenRole
+    #: 只能碰這幾個 Application；None = 全部。
+    applications: frozenset[str] | None = None
+    access_token_id: uuid.UUID | None = None
+
+
+def principal_of(request) -> Principal | None:
+    return (request.scope.get("state") or {}).get("principal")
+
+
+def actor_of(request) -> str:
+    """寫進部署、執行等稽核欄位的「誰做的」（≤ 32 字）。"""
+    principal = principal_of(request)
+    return principal.actor[:32] if principal else "anonymous"
+
+
+def allowed_applications(request) -> list[str] | None:
+    """這個請求只能看到哪幾個 Application；None = 不限。"""
+    principal = principal_of(request)
+    return sorted(principal.applications) if principal and principal.applications is not None else None
+
+
+def _error_body(code: str, message: str, details: dict | None = None) -> bytes:
+    return json.dumps({"error": {"code": code, "message": message, "run_id": None,
+                                 "retryable": False, "details": details or {}}}).encode()
+
+
+async def _respond(send, status: int, body: bytes) -> None:
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode())]})
+    await send({"type": "http.response.body", "body": body})
+
+
+def _outcome(status: int | None) -> AuditOutcome:
+    if status is None or status >= 500:
+        return AuditOutcome.FAILED
+    if status in (401, 403):
+        return AuditOutcome.DENIED
+    return AuditOutcome.FAILED if status >= 400 else AuditOutcome.OK
+
+
+def _from_body(body: bytes, status: int | None, action: str) -> tuple[str | None, str | None]:
+    """回應裡的錯誤 code 與 Application 名稱（紀錄用）。"""
+    try:
+        data = json.loads(body) if body else None
+    except ValueError:
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    error = data.get("error")
+    code = error.get("code") if isinstance(error, dict) and status and status >= 400 else None
+    name = data.get("application_name")
+    if name is None and action == "application.create":
+        name = data.get("name")
+    return code, name if isinstance(name, str) else None
 
 
 class AdminAuthMiddleware:
-    """`/v1/*` 除了上面白名單，都要管理者憑證。其他路徑（Console 靜態檔、`/mcp`、`/internal`）不經這裡。"""
+    """`/v1/*` 的認證、權限、操作紀錄。其他路徑（Console 靜態檔、`/mcp`、`/internal`）不經這裡。"""
 
     def __init__(self, app, *, admin_token: str) -> None:
         self.app = app
@@ -117,17 +233,138 @@ class AdminAuthMiddleware:
                         "Set it before exposing this host to anyone but yourself.")
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] != "http" or not self.admin_token:
-            await self.app(scope, receive, send)
-            return
         path = scope.get("path", "")
-        if not (path == "/v1" or path.startswith("/v1/")) or is_public(scope.get("method", ""), path):
+        if scope["type"] != "http" or not (path == "/v1" or path.startswith("/v1/")):
             await self.app(scope, receive, send)
             return
-        if authenticated(scope.get("headers") or [], self.admin_token):
-            await self.app(scope, receive, send)
+        method = scope.get("method", "")
+        headers = scope.get("headers") or []
+        route = match_route(method, path)
+        writes = method not in _READ_METHODS
+
+        if is_public(method, path):
+            if path == "/v1/session" and writes:
+                await self._run_audited(scope, receive, send, route, Principal("console", ADMIN), app_name=None)
+            else:
+                await self.app(scope, receive, send)
             return
-        await send({"type": "http.response.start", "status": 401,
-                    "headers": [(b"content-type", b"application/json"),
-                                (b"content-length", str(len(_UNAUTHENTICATED)).encode())]})
-        await send({"type": "http.response.body", "body": _UNAUTHENTICATED})
+
+        principal, problem, rejected = await self._principal(headers)
+        if principal is None:
+            body = _error_body("UNAUTHENTICATED", problem)
+            await _respond(send, 401, body)
+            if _bearer(headers) or _cookie(headers, SESSION_COOKIE):
+                # 已撤銷 / 過期的 token 平台認得：記它的名稱；不認得的只記開頭幾個字。
+                await audit.record(source="rest", actor=f"token:{rejected.name}" if rejected
+                                   else self._claimed_actor(headers),
+                                   access_token_id=rejected.id if rejected else None, action=route.action,
+                                   outcome=AuditOutcome.DENIED, method=method, path=path,
+                                   application_name=route.app_ref, status_code=401, error_code="UNAUTHENTICATED")
+            return
+
+        denied, app_name = await self._authorize(principal, route)
+        if denied:
+            await _respond(send, 403, _error_body("PERMISSION_DENIED", denied, {"role": principal.role.value}))
+            await audit.record(source="rest", actor=principal.actor, access_token_id=principal.access_token_id,
+                               action=route.action, outcome=AuditOutcome.DENIED, method=method, path=path,
+                               application_name=app_name, status_code=403, error_code="PERMISSION_DENIED")
+            return
+
+        scope.setdefault("state", {})["principal"] = principal
+        if writes:
+            await self._run_audited(scope, receive, send, route, principal, app_name=app_name)
+        else:
+            await self.app(scope, receive, send)
+
+    def _claimed_actor(self, headers) -> str:
+        presented = _bearer(headers)
+        if access_tokens.looks_like_token(presented):
+            return f"token:{presented[:len(access_tokens.TOKEN_PREFIX) + 6]}…"
+        return "unknown-bearer" if presented else "unknown-cookie"
+
+    async def _principal(self, headers) -> tuple[Principal | None, str, AccessToken | None]:
+        """(principal, 拒絕原因, 被拒的已知 token)。"""
+        presented = _bearer(headers)
+        if presented and access_tokens.looks_like_token(presented):
+            async with db.connection() as conn:
+                row = await access_tokens.resolve(conn, presented)
+                if row is None:
+                    return None, "this token is not known to the platform", None
+                state = access_tokens.state(row)
+                if state != "active":
+                    return None, f"this token is {state}; ask an admin for a new one", row
+                await access_tokens.touch(conn, row)
+            return Principal(
+                actor=f"token:{row.name}", role=AccessTokenRole(row.role), access_token_id=row.id,
+                applications=frozenset(row.applications) if row.applications is not None else None), "", None
+        if not self.admin_token:
+            return Principal("anonymous", ADMIN), "", None
+        if presented and hmac.compare_digest(presented.encode(), self.admin_token.encode()):
+            return Principal("admin-token", ADMIN), "", None
+        cookie = _cookie(headers, SESSION_COOKIE)
+        if cookie and hmac.compare_digest(cookie.encode(), session_value(self.admin_token).encode()):
+            return Principal("console", ADMIN), "", None
+        return None, ("this endpoint needs a token: send Authorization: Bearer <token> "
+                      "(the admin token or an access token), or sign in to the Console"), None
+
+    async def _authorize(self, principal: Principal, route: Route) -> tuple[str | None, str | None]:
+        """回 (拒絕原因或 None, Application 名稱)。"""
+        app_name = route.app_ref
+        if principal.role is ADMIN:
+            return None, app_name
+        if route.level is ADMIN:
+            return (f"this needs an admin token; this token can only "
+                    f"{'read' if principal.role is READ else 'read and deploy'} applications"), app_name
+        if principal.role.rank < route.level.rank:
+            return "this token can only read; this action needs a deploy token", app_name
+        if principal.applications is None or (route.app_ref is None and route.deployment_id is None):
+            return None, app_name
+        app_name = await self._application_name(route)
+        if app_name in principal.applications:
+            return None, app_name
+        # 只回呼叫端自己送來的字（UUID 就回 UUID），不透露它對應到哪個 Application。
+        return f"this token cannot access {route.app_ref or route.deployment_id}", app_name or route.app_ref
+
+    @staticmethod
+    async def _application_name(route: Route) -> str | None:
+        """`{app}` 可以是名稱或 UUID；部署 id 要查是哪個 Application 的。"""
+        async with db.connection() as conn:
+            if route.deployment_id is not None:
+                try:
+                    dep = uuid.UUID(route.deployment_id)
+                except ValueError:
+                    return None
+                return await conn.fetchval(
+                    "SELECT a.name FROM application_deployments d JOIN applications a ON a.id = d.application_id "
+                    "WHERE d.id = $1", dep)
+            ref = route.app_ref or ""
+            try:
+                app_id = uuid.UUID(ref)
+            except ValueError:
+                return ref
+            return await conn.fetchval("SELECT name FROM applications WHERE id = $1", app_id)
+
+    async def _run_audited(self, scope, receive, send, route: Route, principal: Principal, *,
+                           app_name: str | None) -> None:
+        status: int | None = None
+        body = bytearray()
+
+        async def capture(message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body" and len(body) < _AUDIT_BODY_LIMIT:
+                body.extend(message.get("body", b"")[:_AUDIT_BODY_LIMIT - len(body)])
+            await send(message)
+
+        try:
+            await self.app(scope, receive, capture)
+        finally:
+            error_code, body_app = _from_body(bytes(body), status, route.action)
+            actor = principal.actor
+            if route.action == "console.sign_in" and status is not None and status >= 400:
+                actor = "unknown-console"
+            await audit.record(
+                source="rest", actor=actor, access_token_id=principal.access_token_id, action=route.action,
+                outcome=_outcome(status), method=scope.get("method"), path=scope.get("path"),
+                application_name=app_name or body_app, status_code=status or 500, error_code=error_code)

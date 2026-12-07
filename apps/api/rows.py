@@ -442,10 +442,57 @@ class ApplicationDeleteRequest(RowMixin):
     decided_by: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class AccessToken(RowMixin):
+    """管理者發的限定權限 token（specs/api.md〈認證〉）。"""
+
+    TABLE: ClassVar[str] = "access_tokens"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "name", "role", "applications", "token_hash", "token_prefix",
+        "created_by", "created_at", "expires_at", "last_used_at", "revoked_at",
+    )
+    id: uuid.UUID
+    name: str
+    role: str
+    #: 只能碰這幾個 Application（名稱）；None = 全部。
+    applications: list[str] | None
+    token_hash: str
+    token_prefix: str
+    created_by: str
+    created_at: datetime
+    expires_at: datetime | None
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEvent(RowMixin):
+    """一筆操作紀錄（specs/api.md〈操作紀錄〉）。"""
+
+    TABLE: ClassVar[str] = "audit_events"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "created_at", "source", "actor", "access_token_id", "mcp_key_id", "action",
+        "method", "path", "application_name", "status_code", "outcome", "error_code",
+    )
+    id: uuid.UUID
+    created_at: datetime
+    source: str
+    actor: str
+    access_token_id: uuid.UUID | None
+    mcp_key_id: uuid.UUID | None
+    action: str
+    method: str | None
+    path: str | None
+    application_name: str | None
+    status_code: int | None
+    outcome: str
+    error_code: str | None
+
+
 ALL_ROWS: tuple[type[RowMixin], ...] = (
     Agent, AgentVersion, Run, RunEvent, LlmCall, AgentLlmCredential,
     AgentContainer, AgentApiKey, AgentSettings, AgentSecret,
     AgentEgressRule, AgentEmailSender, EgressCall,
     Application, ApplicationRevision, ApplicationDeployment, RegistryCredential, ApplicationSecret,
-    ApplicationRun, ApplicationDeleteRequest,
+    ApplicationRun, ApplicationDeleteRequest, AccessToken, AuditEvent,
 )

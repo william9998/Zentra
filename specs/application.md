@@ -274,7 +274,7 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 
 ## REST
 
-全部要管理者 token（`specs/api.md` §認證）。`{app}` 可以是 UUID 或名稱。
+要管理者 token，或權限夠的限定權限 token（`specs/api.md`〈認證〉：`read` 只讀、`deploy` 再加部署 / 回滾 / 執行 / 暫停 / 改 spec，建立、刪除、機密的值只有 admin）。`{app}` 可以是 UUID 或名稱。
 
 | Method | Path | 回應 | 說明 |
 |---|---|---|---|
@@ -308,7 +308,7 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
   "actor": "admin-token", "mcp_check": null, "created_at": "…", "started_at": "…", "finished_at": "…" }
 ```
 
-`actor`：`admin-token`（帶 Bearer）· `console`（cookie）· `anonymous`（沒設管理者 token 的平台）· `mcp:<key 名稱>`（AI 透過 MCP，見 `specs/mcp.md`〈管理 Application〉）。
+`actor`：`admin-token`（帶 Bearer）· `console`（cookie）· `token:<名稱>`（限定權限的 token，≤ 32 字）· `anonymous`（沒設管理者 token 的平台）· `mcp:<key 名稱>`（AI 透過 MCP，見 `specs/mcp.md`〈管理 Application〉）。每個修改動作另外記在操作紀錄（`specs/api.md`〈操作紀錄〉）。
 Application 的回應多一個 `delete_request`：AI 送來、還在等人處理的刪除申請（沒有是 `null`）。
 
 ## 設定
@@ -329,12 +329,13 @@ Application 的回應多一個 `delete_request`：AI 送來、還在等人處理
 
 `packages/cli/zentra.py`（`zentra` 指令，用法見 `packages/cli/README.md`）：一個檔案、只用 Python 標準函式庫（3.9+），呼叫上面的 REST，不另立規則。
 
-- 認證：管理者 token，來源依序 `ZENTRA_TOKEN` → `ZENTRA_ADMIN_TOKEN` → `zentra login` 存的設定檔（`~/.config/zentra/config.json`，`600`）。
+- 認證：管理者 token 或限定權限的 token（CI 建議用只限那個 Application 的 `deploy` token），來源依序 `ZENTRA_TOKEN` → `ZENTRA_ADMIN_TOKEN` → `zentra login` 存的設定檔（`~/.config/zentra/config.json`，`600`）。
   設定檔的 token 只送給設定檔裡那個網址；token 不收指令參數。
 - `deploy` / `rollback` 預設每 3 秒查一次直到結束：`SUCCEEDED` / `SUPERSEDED` exit 0；`FAILED` exit 1，印出 stage、訊息、每個 Pod 的狀態與最後幾行 log。
   `run` 等到執行結束並印出 log，`FAILED` exit 1。平台拒絕（`4xx`）、連不上、等超過 `--timeout` 都 exit 1。`--json` 印原始回應。
 - `apps delete` 直接刪（同 `DELETE`），要打名稱確認，沒有終端機要 `--yes`；`secrets set` 的值從終端機（不顯示）、檔案或 stdin 讀。
-  這兩件事 MCP 做不到（見 `specs/mcp.md`〈管理 Application〉），CLI 拿的是管理者 token。
+  這兩件事要 admin（管理者 token 或 admin token）；MCP 做不到（見 `specs/mcp.md`〈管理 Application〉）。
+- `zentra tokens create/list/revoke` 管限定權限的 token、`zentra audit` 查操作紀錄（都要 admin，見 `specs/api.md`〈Token〉〈操作紀錄〉）。
 - GitHub Actions 裡（`GITHUB_ACTIONS=true`）錯誤行用 `::error::` 開頭。
 
 範例 workflow（`examples/github-actions/`）建 `linux/amd64` + `linux/arm64`、推 GHCR、用 **digest** 跑 `zentra.py deploy`、commit SHA 當 `--idempotency-key`；值經 `env` 傳進指令。

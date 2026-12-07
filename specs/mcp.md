@@ -95,7 +95,8 @@ MCP key 開了 `manage_applications` 才有（建立時帶，或 `PUT /v1/mcp-ke
 - **刪除**：`app_request_delete` 只建一筆申請（`application_delete_requests`），Application 照常跑。人在 Console 的 Applications 頁（或詳細頁）按「同意刪除」才真的刪，按「拒絕」或 **24 小時**沒處理就作廢。同一個 Application 同時只有一筆待處理的申請，AI 重複申請拿回同一筆。同意 / 拒絕的 REST（`/v1/application-delete-requests/…`）要管理者憑證，MCP key 打不進去（`401`），所以 AI 沒辦法自己同意。
 - **機密的值**：讀不到、也寫不了；AI 只能在 spec 的 `secrets` 引用名稱，值由人在 Console 填。
 - MCP key、registry 憑證、Agent 的管理：沒有工具。
-- 這些限制只管 MCP key。管理者 token 本身什麼都能做（含直接刪除），只給人和 CI，不要給 AI。
+- 這些限制只管 MCP key。管理者 token 本身什麼都能做（含直接刪除），只給人，不要給 AI；CI 用限定權限的 `deploy` token（`specs/api.md`〈認證〉）。
+- 每次呼叫修改類工具（成功、失敗都算）記一筆操作紀錄，`source = mcp`、`actor = mcp:<key 名稱>`、`action` = 工具名（`specs/api.md`〈操作紀錄〉）；只讀的工具不記。
 
 實測（2026-12-07）：
 - 沒開權限的 key：`tools/list` 沒有任何 `app_*`；開了的有 19 個；勾了 Agent 又開權限的 key 兩種都有。關掉權限後再呼叫 → `Unknown tool`。

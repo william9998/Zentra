@@ -52,6 +52,8 @@ docker compose exec -T app python -m apps.api.migrations
 | `application_deployments` | 一次部署 | `status` ∈ PENDING / IN_PROGRESS / SUCCEEDED / FAILED / SUPERSEDED；同 Application 同時最多一筆 IN_PROGRESS（worker 保證）；partial unique `(application_id, idempotency_key)`；`request_hash` 判斷同 key 是否同內容；`requested_image` 呼叫端原本送的（可能是 tag）；`mcp_check` MCP 檢查通過的摘要（`type = mcp`，其他是 NULL） |
 | `registry_credentials` | 一個 registry 主機的唯讀憑證 | `host` 唯一（`docker.io` 已正規化）；`ciphertext` 用 `ZENTRA_APPS_SECRET_KEY`（不是 `ZENTRA_SECRET_KEY`）加密；`last_four` 給畫面 |
 | `application_runs` | 排程工作的一次執行 | `status` ∈ PENDING / RUNNING / SUCCEEDED / FAILED；`trigger` ∈ SCHEDULE / MANUAL / RERUN；`job_name`（k3s Job）唯一；`log_tail` 最後 64 KB；每 Application 留 100 筆；跟著 Application `CASCADE` |
+| `access_tokens` | 限定權限的 token（`specs/api.md`〈認證〉） | 只存 SHA-256（`token_hash` 唯一）；`role` ∈ read / deploy / admin；`applications` 是名稱陣列，`NULL` = 全部，admin 必須 `NULL`（CHECK）；撤銷是軟的 |
+| `audit_events` | 操作紀錄（`specs/api.md`〈操作紀錄〉） | `source` ∈ rest / mcp；`outcome` ∈ OK / DENIED / FAILED；token、MCP key 刪掉時 `SET NULL`；留 90 天，app 寫入時順手刪更舊的 |
 | `application_delete_requests` | AI（MCP）申請刪除 Application | `status` ∈ PENDING / APPROVED / REJECTED / EXPIRED；一個 Application 同時只有一筆 PENDING（部分唯一索引）；`expires_at` = 建立 + 24 小時，過期的 PENDING 在讀寫時收成 EXPIRED；跟著 Application `CASCADE` |
 | `application_secrets` | Application 的機密 | PK `(application_id, name)`，跟著 Application `CASCADE`；`ciphertext` 用 `ZENTRA_APPS_SECRET_KEY` 加密；spec 只存名稱 |
 

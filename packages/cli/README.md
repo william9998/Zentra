@@ -23,7 +23,8 @@ zentra logout
 - CI 用環境變數：`ZENTRA_URL`、`ZENTRA_TOKEN`（`ZENTRA_ADMIN_TOKEN` 也認得）。環境變數優先於設定檔。
 - 存下來的 token 只會送給存下來的那個網址：`--url` / `ZENTRA_URL` 指到別的平台時不會帶上它。
 - token 不收指令參數（會留在 shell 歷史與 CI log）。用 `http://` 連非本機平台時會警告 token 沒加密。
-- token 是平台的管理者 token；只能部署、不能刪除的限定權限 token 在 roadmap P2。
+- token 可以是管理者 token，或管理者發的限定權限 token（`zt_…`：`read` / `deploy` / `admin`，可只限幾個 Application，見 `specs/api.md`〈認證〉）。
+  CI 用只限那個 Application 的 `deploy` token；權限不夠的指令會得到 `PERMISSION_DENIED`。
 
 ## 指令
 
@@ -46,6 +47,9 @@ zentra logout
 | `zentra secrets list APP` | 機密名稱、哪些環境變數在用；**沒有值** |
 | `zentra secrets set APP NAME [--from-file FILE]` | 存值：終端機會問兩次（不顯示）；或從檔案、stdin 讀（結尾一個換行會去掉）。下一次部署起生效 |
 | `zentra secrets unset APP NAME` | 刪除；spec 還在用的不能刪 |
+| `zentra tokens create NAME --role read\|deploy\|admin [--app APP]… [--expires-days N]` | 發限定權限的 token，**只印這一次**（印到 stdout，說明在 stderr，可直接 `> file`） |
+| `zentra tokens list` · `zentra tokens revoke ID` | token 清單（狀態、最後使用時間，沒有 token 本身）· 撤銷，立刻失效 |
+| `zentra audit [--app APP] [--actor WHO] [--outcome OK\|DENIED\|FAILED] [--source rest\|mcp]` | 操作紀錄：誰在什麼時候改了什麼，新的在前、90 天 |
 
 `--spec FILE` 是 JSON 檔（`-` = stdin），格式見 `specs/application.md`〈spec〉，或看 `zentra apps get APP --json` 的 `spec`。
 
@@ -70,5 +74,5 @@ zentra logout
 
 ## 和 MCP 管理工具的差別
 
-CLI 是給人和 CI 用的，拿的是管理者 token：可以直接刪除、可以存機密的值。
+CLI 是給人和 CI 用的：拿管理者 token（或 admin token）可以直接刪除、可以存機密的值；`deploy` token 不行。
 AI 透過 MCP 管理（`specs/mcp.md`〈管理 Application〉）只能**申請**刪除、碰不到機密的值。

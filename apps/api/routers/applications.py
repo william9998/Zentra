@@ -12,8 +12,7 @@ CI 的典型呼叫：
 from fastapi import APIRouter, Header, Query, Request, Response
 
 from apps.api import db
-from apps.api.auth import actor
-from apps.api.config import get_settings
+from apps.api.auth import actor_of, allowed_applications
 from apps.api.schemas import (
     ApplicationListResponse,
     ApplicationLogsResponse,
@@ -36,7 +35,7 @@ from apps.api.services import application_ops as ops
 from apps.api.services import applications as service
 
 def _actor(request: Request) -> str:
-    return actor(request.scope.get("headers") or [], get_settings().admin_token)
+    return actor_of(request)
 
 
 router = APIRouter(prefix="/v1/applications", tags=["applications"])
@@ -51,9 +50,11 @@ async def create_application(body: CreateApplicationRequest) -> ApplicationRespo
 
 @router.get("", response_model=ApplicationListResponse)
 async def list_applications(
-    limit: int = Query(default=50, ge=1, le=100), cursor: str | None = None,
+    request: Request, limit: int = Query(default=50, ge=1, le=100), cursor: str | None = None,
 ) -> ApplicationListResponse:
-    items, next_cursor = await ops.list_applications(limit=limit, cursor=cursor)
+    """限定了 Application 的 token 只看得到那幾個。"""
+    items, next_cursor = await ops.list_applications(limit=limit, cursor=cursor,
+                                                     only=allowed_applications(request))
     return ApplicationListResponse(items=items, next_cursor=next_cursor)
 
 

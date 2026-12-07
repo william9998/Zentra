@@ -5,8 +5,7 @@
 
 from fastapi import APIRouter, Query, Request
 
-from apps.api.auth import actor
-from apps.api.config import get_settings
+from apps.api.auth import actor_of
 from apps.api.enums import DeleteRequestStatus
 from apps.api.schemas import DeleteRequestListResponse, DeleteRequestResponse
 from apps.api.services import app_delete_requests as requests
@@ -15,7 +14,7 @@ router = APIRouter(prefix="/v1/application-delete-requests", tags=["applications
 
 
 def _actor(request: Request) -> str:
-    return actor(request.scope.get("headers") or [], get_settings().admin_token)
+    return actor_of(request)
 
 
 @router.get("", response_model=DeleteRequestListResponse)
