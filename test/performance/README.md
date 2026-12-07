@@ -4,6 +4,8 @@
 
 壓的是**你正在用的那套服務**，不是另外起一套：Run 會寫進同一個資料庫，跑完記得收尾（見最後一節）。
 
+這份是 **Agent** 的壓測。**Application**（k3s 上自己開 port 的服務）的容量測試、結果與重跑方式見 [`CAPACITY.md`](CAPACITY.md)（腳本 `apps_capacity.py`、`apps_locustfile.py`）。
+
 ## 第一次：建 venv、準備測試 Agent
 
 ```bash

@@ -103,7 +103,7 @@ groups:
 
       # 佇列只增不減 = 沒人在消化：worker 掛了、卡住，或量真的超過處理能力
       - alert: Celery 佇列堆積
-        expr: redis_key_size{key=~"q.run|q.build"} > 20
+        expr: redis_key_size{key=~"q.run|q.build|q.inspect"} > 20
         for: 10m
         labels: { severity: warning }
         annotations:

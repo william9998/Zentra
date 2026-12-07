@@ -94,7 +94,7 @@ Fernet 密文（`agent_secrets`、`agent_llm_credentials`）用 `ZENTRA_SECRET_K
 | `k3s:resident-refresh:{agent_id}` | String | 5 秒 | `SET NX`：Console 查容器時，同一個 Agent 5 秒內只派一次快照更新 | `services/containers.py` |
 | `app_deploy:{deployment_id}` | String | 上線上限 + 300 秒 | 「有一個任務正在處理這筆部署」，值是 Celery task id；同一筆被派好幾次時只有一個做 | `apps/worker/tasks/applications.py` |
 | `sandbox:inflight` | Sorted Set | 2400 秒 | 一次性沙盒併發租約（1200 秒過期，上限 `SANDBOX_MAX_CONCURRENT`） | `apps/sandbox/manager.py` |
-| `q.run` / `q.build` | List | 無 | Celery 佇列 | `apps/worker/celery_app.py` |
+| `q.run` / `q.build` / `q.inspect` | List | 無 | Celery 佇列（`q.inspect` 只放查 Application 實況，worker 容器裡另一個行程吃，見 `apps/worker/start.sh`） | `apps/worker/celery_app.py` |
 | `unacked*`、`_kombu.binding.*`、`celery-task-meta-*` | — | meta 1 天 | Celery / kombu 內部 | |
 
 - 事件：先 commit `run_events` 再 `XADD`；SSE 從 DB 依 `seq` 讀，`XREAD BLOCK 1000` 只用來被叫醒。

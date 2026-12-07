@@ -29,6 +29,11 @@ log = logging.getLogger(__name__)
 WINDOW_SECONDS = 3600
 STEP_SECONDS = 120
 PROMETHEUS_TIMEOUT_SECONDS = 5.0
+#: 同一個 app 的流量多久內共用一次查詢。Prometheus 本來就 15 秒才抓一次（scrape_interval），
+#: 更常問也不會變；很多人同時開著頁面時，一次查詢六條 PromQL 會把 Prometheus 拖慢（CAPACITY.md 的 E）。
+TRAFFIC_CACHE_SECONDS = 15.0
+_TRAFFIC_CACHE_MAX = 1000
+_traffic_cache: dict[tuple[str, str], tuple[float, asyncio.Task]] = {}
 
 
 async def usage(app_name: str, *, timeout: float) -> tuple[list[ApplicationPodUsage], str | None]:
@@ -85,7 +90,23 @@ async def traffic(app: Application, namespace: str) -> tuple[ApplicationTraffic 
     url = get_settings().prometheus_url.rstrip("/")
     if not url:
         return None, "NOT_CONFIGURED"
-    service = traefik_service(namespace, app.name)
+    # 同時進來的請求共用同一個查詢（存的是 Task），結果留 TRAFFIC_CACHE_SECONDS。
+    key = (namespace, app.name)
+    now = time.monotonic()
+    cached = _traffic_cache.get(key)
+    if cached is None or cached[0] <= now:
+        if len(_traffic_cache) >= _TRAFFIC_CACHE_MAX:
+            for stale in [k for k, (expires, _) in _traffic_cache.items() if expires <= now]:
+                del _traffic_cache[stale]
+            if len(_traffic_cache) >= _TRAFFIC_CACHE_MAX:
+                _traffic_cache.clear()
+        cached = (now + TRAFFIC_CACHE_SECONDS, asyncio.ensure_future(_query_traffic(url, namespace, app.name)))
+        _traffic_cache[key] = cached
+    return await asyncio.shield(cached[1])
+
+
+async def _query_traffic(url: str, namespace: str, app_name: str) -> tuple[ApplicationTraffic | None, str | None]:
+    service = traefik_service(namespace, app_name)
     requests = f'traefik_service_requests_total{{service="{service}"}}'
     errors = f'traefik_service_requests_total{{service="{service}", code=~"5.."}}'
     buckets = f'traefik_service_request_duration_seconds_bucket{{service="{service}"}}'
@@ -105,7 +126,7 @@ async def traffic(app: Application, namespace: str) -> tuple[ApplicationTraffic 
                        end=end),
             )
     except (httpx.HTTPError, ValueError, KeyError) as exc:
-        log.warning("prometheus query for app %s failed: %s", app.name, exc)
+        log.warning("prometheus query for app %s failed: %s", app_name, exc)
         return None, "UNREACHABLE"
     rpm_points, ratio_points, p95_points = _series(rpm), _series(ratio), _series(p95)
     requests_total = round(_scalar(total) or 0)
