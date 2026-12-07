@@ -204,7 +204,7 @@ class McpKey(RowMixin):
     TABLE: ClassVar[str] = "mcp_keys"
     COLUMNS: ClassVar[tuple[str, ...]] = (
         "id", "name", "key_hash", "key_prefix",
-        "created_at", "last_used_at", "revoked_at",
+        "created_at", "last_used_at", "revoked_at", "manage_applications",
     )
     id: uuid.UUID
     name: str
@@ -213,6 +213,8 @@ class McpKey(RowMixin):
     created_at: datetime
     last_used_at: datetime | None
     revoked_at: datetime | None
+    #: 開了才多出管理 Application 的 MCP 工具。
+    manage_applications: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -419,10 +421,31 @@ class ApplicationRun(RowMixin):
     log_truncated: bool
 
 
+@dataclass(frozen=True, slots=True)
+class ApplicationDeleteRequest(RowMixin):
+    """AI（MCP）申請刪除 Application；人在 Console 同意才刪。"""
+
+    TABLE: ClassVar[str] = "application_delete_requests"
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "id", "application_id", "status", "reason", "requested_by", "mcp_key_id",
+        "created_at", "expires_at", "decided_at", "decided_by",
+    )
+    id: uuid.UUID
+    application_id: uuid.UUID
+    status: str
+    reason: str | None
+    requested_by: str
+    mcp_key_id: uuid.UUID | None
+    created_at: datetime
+    expires_at: datetime
+    decided_at: datetime | None
+    decided_by: str | None
+
+
 ALL_ROWS: tuple[type[RowMixin], ...] = (
     Agent, AgentVersion, Run, RunEvent, LlmCall, AgentLlmCredential,
     AgentContainer, AgentApiKey, AgentSettings, AgentSecret,
     AgentEgressRule, AgentEmailSender, EgressCall,
     Application, ApplicationRevision, ApplicationDeployment, RegistryCredential, ApplicationSecret,
-    ApplicationRun,
+    ApplicationRun, ApplicationDeleteRequest,
 )

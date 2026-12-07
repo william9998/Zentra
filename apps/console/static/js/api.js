@@ -521,6 +521,7 @@ function viewMcpKey(raw) {
     name: raw.name,
     keyPrefix: raw.key_prefix,
     agentIds: Array.isArray(raw.agent_ids) ? raw.agent_ids : [],
+    manageApplications: raw.manage_applications === true,
     createdAt: toDate(raw.created_at),
     lastUsedAt: toDate(raw.last_used_at),
     revokedAt: toDate(raw.revoked_at),
@@ -537,8 +538,10 @@ export async function listMcpKeys() {
 }
 
 /** POST /v1/mcp-keys —— `plaintext` 只有這一次拿得到。 */
-export async function issueMcpKey(name, agentIds) {
-  const raw = await req('/mcp-keys', jsonPost({ name, agent_ids: agentIds }));
+export async function issueMcpKey(name, agentIds, manageApplications = false) {
+  const raw = await req('/mcp-keys', jsonPost({
+    name, agent_ids: agentIds, manage_applications: manageApplications,
+  }));
   return Object.assign(viewMcpKey(raw), { plaintext: raw.key });
 }
 
@@ -546,6 +549,12 @@ export async function issueMcpKey(name, agentIds) {
 export async function setMcpKeyAgents(keyId, agentIds) {
   return viewMcpKey(await req('/mcp-keys/' + encodeURIComponent(keyId) + '/agents',
     jsonPut({ agent_ids: agentIds })));
+}
+
+/** PUT /v1/mcp-keys/{id}/permissions —— 開關「管理 Application」，下一次 tools/list 就生效。 */
+export async function setMcpKeyPermissions(keyId, manageApplications) {
+  return viewMcpKey(await req('/mcp-keys/' + encodeURIComponent(keyId) + '/permissions',
+    jsonPut({ manage_applications: manageApplications })));
 }
 
 /** DELETE /v1/mcp-keys/{id} —— 軟撤銷，回 200 帶 revoked_at。 */
@@ -994,9 +1003,42 @@ function viewApplication(raw) {
       nextRunAt: toDate(raw.schedule.next_run_at),
     } : null,
     deleting: raw.deleting === true,
+    // AI（MCP）送來、還在等人處理的刪除申請。
+    deleteRequest: raw.delete_request ? viewDeleteRequest(raw.delete_request) : null,
     createdAt: toDate(raw.created_at),
     updatedAt: toDate(raw.updated_at),
   };
+}
+
+/** AI 申請刪除 Application（specs/mcp.md〈管理 Application〉）。人同意才刪。 */
+function viewDeleteRequest(raw) {
+  return {
+    requestId: raw.request_id,
+    applicationName: raw.application_name,
+    status: raw.status,
+    reason: raw.reason,
+    requestedBy: raw.requested_by,
+    createdAt: toDate(raw.created_at),
+    expiresAt: toDate(raw.expires_at),
+    decidedAt: toDate(raw.decided_at),
+    decidedBy: raw.decided_by,
+  };
+}
+
+/** GET /v1/application-delete-requests —— `status` 省略 = 全部（新的在前，最多 100 筆）。 */
+export async function listDeleteRequests(status) {
+  const raw = await req('/application-delete-requests' + (status ? '?status=' + encodeURIComponent(status) : ''));
+  return (raw && raw.items ? raw.items : []).map(viewDeleteRequest);
+}
+
+export async function approveDeleteRequest(requestId) {
+  return viewDeleteRequest(await req('/application-delete-requests/' + encodeURIComponent(requestId)
+    + '/approve', jsonPost({})));
+}
+
+export async function rejectDeleteRequest(requestId) {
+  return viewDeleteRequest(await req('/application-delete-requests/' + encodeURIComponent(requestId)
+    + '/reject', jsonPost({})));
 }
 
 const appPath = (ref) => '/applications/' + encodeURIComponent(ref);

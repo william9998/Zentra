@@ -13,6 +13,10 @@ const POLL_MS = 3000;
 
 const ACTOR_LABEL = { 'admin-token': 'CI / token', console: 'Console', anonymous: '—' };
 
+/** `mcp:<key 名稱>` = AI 透過 MCP 做的（specs/mcp.md〈管理 Application〉）。 */
+const actorLabel = (actor) => (actor && actor.startsWith('mcp:') ? 'MCP：' + actor.slice(4)
+  : ACTOR_LABEL[actor] || actor);
+
 const FRAME = `
   <section class="card">
     <div class="card-header"><h2 class="card-title">部署</h2></div>
@@ -91,7 +95,7 @@ export function mount(root, props = {}) {
       row.appendChild(statusNode(d.status));
       row.appendChild(el('span', 'mono', 'v' + d.revision));
       row.appendChild(d.requestedImage ? imageNode(d.requestedImage) : el('span', 'text-secondary', '回滾'));
-      row.appendChild(el('span', 'text-secondary', ACTOR_LABEL[d.actor] || d.actor));
+      row.appendChild(el('span', 'text-secondary', actorLabel(d.actor)));
       row.appendChild(el('span', 'text-secondary', formatDateTime(d.finishedAt || d.createdAt)));
       const actions = el('div', 'data-row-actions');
       if (d.error) {

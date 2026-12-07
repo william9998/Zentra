@@ -283,6 +283,9 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
 | `GET` | `/v1/applications/{app}` | `200` | 含 `endpoint`、`live_revision`、`latest_deployment`；排程工作另有 `schedule: {schedule, timezone, paused, next_run_at}`（線上版本的排程） |
 | `PATCH` | `/v1/applications/{app}` | `200` | `{description?, spec?}`：改**下一次部署**的設定，不會自己重新部署 |
 | `DELETE` | `/v1/applications/{app}` | `202` | 登記刪除（`deleting: true`）；worker 收掉 k3s 資源後連 revision、部署紀錄一起刪 |
+| `GET` | `/v1/application-delete-requests?status=PENDING` | `200` | AI（MCP）送來的刪除申請，新的在前，最多 100 筆（見 `specs/mcp.md`〈管理 Application〉） |
+| `POST` | `/v1/application-delete-requests/{id}/approve` | `200` | 同意：和 `DELETE` 一樣登記刪除。已處理過或過期 → `409` |
+| `POST` | `/v1/application-delete-requests/{id}/reject` | `200` | 拒絕：Application 不動。已處理過或過期 → `409` |
 | `POST` | `/v1/applications/{app}/deployments` | `202` | `{image_ref, spec?}`，`image_ref` 是 tag 或 digest；可帶 `Idempotency-Key`（≤ 128 字）。registry 問不到 `422`，刪除中 `409` |
 | `GET` | `/v1/applications/{app}/deployments` | `200` | 分頁，新的在前 |
 | `GET` | `/v1/applications/{app}/revisions` | `200` | 分頁，新的在前 |
@@ -305,7 +308,8 @@ worker：輪到它 → IN_PROGRESS → 套用 k3s 資源 → 等新版本全部�
   "actor": "admin-token", "mcp_check": null, "created_at": "…", "started_at": "…", "finished_at": "…" }
 ```
 
-`actor`：`admin-token`（帶 Bearer）· `console`（cookie）· `anonymous`（沒設管理者 token 的平台）。
+`actor`：`admin-token`（帶 Bearer）· `console`（cookie）· `anonymous`（沒設管理者 token 的平台）· `mcp:<key 名稱>`（AI 透過 MCP，見 `specs/mcp.md`〈管理 Application〉）。
+Application 的回應多一個 `delete_request`：AI 送來、還在等人處理的刪除申請（沒有是 `null`）。
 
 ## 設定
 

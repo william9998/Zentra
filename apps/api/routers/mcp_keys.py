@@ -12,6 +12,7 @@ from apps.api.schemas import (
     McpKeyListResponse,
     McpKeyResponse,
     SetMcpKeyAgentsRequest,
+    SetMcpKeyPermissionsRequest,
 )
 from apps.api.services import mcp_keys
 
@@ -21,7 +22,7 @@ router = APIRouter(prefix="/v1/mcp-keys", tags=["mcp"])
 def _view(row, agent_ids: list[str]) -> McpKeyResponse:
     return McpKeyResponse(
         key_id=str(row.id), name=row.name, key_prefix=row.key_prefix, agent_ids=agent_ids,
-        created_at=row.created_at, last_used_at=row.last_used_at, revoked_at=row.revoked_at,
+        manage_applications=row.manage_applications, created_at=row.created_at, last_used_at=row.last_used_at, revoked_at=row.revoked_at,
     )
 
 
@@ -29,7 +30,8 @@ def _view(row, agent_ids: list[str]) -> McpKeyResponse:
 async def issue_mcp_key(body: CreateMcpKeyRequest) -> IssuedMcpKeyResponse:
     """發一把 MCP key 並勾選 Agent。**`key` 只在這次回應出現，之後讀不回來。**"""
     async with db.transaction() as conn:
-        issued = await mcp_keys.issue(conn, body.name, body.agent_ids)
+        issued = await mcp_keys.issue(conn, body.name, body.agent_ids,
+                                      manage_applications=body.manage_applications)
         selected = (await mcp_keys.agent_ids_by_key(conn, [issued.row.id]))[issued.row.id]
     return IssuedMcpKeyResponse(**_view(issued.row, selected).model_dump(), key=issued.plaintext)
 
@@ -52,6 +54,16 @@ async def set_mcp_key_agents(key_id: str, body: SetMcpKeyAgentsRequest) -> McpKe
     async with db.transaction() as conn:
         row = await mcp_keys.load_key(conn, key_id)
         await mcp_keys.set_agents(conn, row, body.agent_ids)
+        selected = (await mcp_keys.agent_ids_by_key(conn, [row.id]))[row.id]
+    return _view(row, selected)
+
+
+@router.put("/{key_id}/permissions", response_model=McpKeyResponse)
+async def set_mcp_key_permissions(key_id: str, body: SetMcpKeyPermissionsRequest) -> McpKeyResponse:
+    """開關這把 key 能不能管理 Application（部署、回滾…；刪除只能申請）。下一次 `tools/list` 就生效。"""
+    async with db.transaction() as conn:
+        row = await mcp_keys.load_key(conn, key_id)
+        row = await mcp_keys.set_permissions(conn, row, manage_applications=body.manage_applications)
         selected = (await mcp_keys.agent_ids_by_key(conn, [row.id]))[row.id]
     return _view(row, selected)
 

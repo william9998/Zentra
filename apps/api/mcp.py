@@ -2,6 +2,7 @@
 
 **一個接口，Agent 是 tools。** 呼叫端帶 MCP key（`mcp_keys`），`tools/list` 列出這把 key
 勾選的每個 Agent、其最新 PUBLISHED 版本的每個 entrypoint；對方的 LLM 看 tool 清單決定呼叫哪個。
+key 開了 `manage_applications`，再多出管理 Application 的工具（`mcp_app_tools.py`）。
 
 **與 REST 同源。** tool 的 `inputSchema` 用 `services.agents.mcp_tools()` —— 和 REST 驗證 `input`
 用的是同一份 `version.entrypoints`，不是另外生成一套 schema。`tools/call` 走同一個
@@ -37,6 +38,7 @@ from fastmcp.tools import Tool, ToolResult
 from apps.api import db
 from apps.api.deps import load_run
 from apps.api.enums import ErrorCode, RunStatus, RunTrigger
+from apps.api.mcp_app_tools import build_tools as build_app_tools
 from apps.api.errors import ZentraError
 from apps.api.rows import Agent, McpKey
 from apps.api.schemas import CreateRunRequest
@@ -159,6 +161,13 @@ async def _collect_tools(conn: Any, key: McpKey) -> list[_EntrypointTool]:
     return tools
 
 
+def _base_url(scope: dict) -> str:
+    """呼叫端連進來的網址（給工具回訊息時指路到 Console 用）。"""
+    host = next((value.decode("latin-1") for name, value in scope.get("headers", []) if name.lower() == b"host"),
+                "localhost")
+    return f"{scope.get('scheme', 'http')}://{host}{scope.get('root_path', '')}"
+
+
 def _bearer(scope: dict) -> str:
     """從 ASGI scope 取出 Bearer token。
 
@@ -193,6 +202,9 @@ class _McpEndpoint:
         server = FastMCP(name="zentra")
         for tool in tools:
             server.add_tool(tool)
+        if key.manage_applications:
+            for tool in build_app_tools(key, console_url=_base_url(scope)):
+                server.add_tool(tool)
         app = server.http_app(path="/", stateless_http=True)
 
         # 內層 app 掛在 "/"，所以把 `/mcp` 併進 root_path，剩餘路徑才會是 "/"。

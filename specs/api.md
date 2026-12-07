@@ -184,14 +184,15 @@ Query：`agent_id` · `api_key_id` · `status` · `trigger` · `created_after` �
 
 | Method | Path | 回應 |
 |---|---|---|
-| `POST` | `/v1/mcp-keys`，`{name, agent_ids}` | `201`，明文 `key` 只出現這次；不存在的 Agent → `404` |
+| `POST` | `/v1/mcp-keys`，`{name, agent_ids, manage_applications?}` | `201`，明文 `key` 只出現這次；不存在的 Agent → `404`。`manage_applications` 預設 `false` |
 | `GET` | `/v1/mcp-keys` | `200`，`{endpoint, items}`，含已撤銷 |
 | `PUT` | `/v1/mcp-keys/{key_id}/agents`，`{agent_ids}` | `200`，整份取代；已撤銷 → `409` |
+| `PUT` | `/v1/mcp-keys/{key_id}/permissions`，`{manage_applications}` | `200`；已撤銷 → `409`。開了這把 key 多出管理 Application 的工具（`specs/mcp.md`〈管理 Application〉） |
 | `DELETE` | `/v1/mcp-keys/{key_id}` | `200`，帶 `revoked_at` |
 
 ```json
 { "key_id": "…", "name": "…", "key": "zmcp_live_…", "key_prefix": "zmcp_live_a1b2",
-  "agent_ids": ["…"], "created_at": "…", "last_used_at": null, "revoked_at": null }
+  "agent_ids": ["…"], "manage_applications": false, "created_at": "…", "last_used_at": null, "revoked_at": null }
 ```
 
 ## 用量

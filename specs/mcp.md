@@ -1,8 +1,9 @@
 # MCP 接口
 
 平台只有一個 MCP 接口 `/mcp`。Agent 被勾選進某把 MCP key，成為那把 key 看得到的 tools。
+key 開了 `manage_applications`，還多出管理 Application 的工具（見〈管理 Application〉）。
 
-程式：協定 `apps/api/mcp.py` · key 與勾選 `apps/api/services/mcp_keys.py` · REST `apps/api/routers/mcp_keys.py`。
+程式：協定 `apps/api/mcp.py` · 管理工具 `apps/api/mcp_app_tools.py` · key 與勾選 `apps/api/services/mcp_keys.py` · REST `apps/api/routers/mcp_keys.py`。
 
 ## 端點
 
@@ -66,3 +67,39 @@ REST 和 MCP 共用同一份 entrypoints schema、同一個 `services.runs.creat
 - `/mcp` 只認 `zmcp_live_…`；`zk_live_…` → `401`。
 - MCP 建的 Run：`api_key_id = NULL`、`mcp_key_id = <key>`，所以在 `usage.by_key` 裡歸到 `key_id: null`。
 - 管理端點看 [api.md](api.md) §MCP key。
+
+## 管理 Application
+
+讓 AI（Claude Code、Cursor…）透過同一個 `/mcp` 查狀態、看 log、部署、回滾 Application（`specs/application.md`）。
+MCP key 開了 `manage_applications` 才有（建立時帶，或 `PUT /v1/mcp-keys/{id}/permissions`；Console 的 MCP 頁有開關），預設關。
+下一次 `tools/list` 就生效。同一把 key 可以同時勾 Agent 又能管理。
+
+| tool | 做什麼 |
+|---|---|
+| `app_list` · `app_get` | 清單（摘要）/ 一個 Application 的完整樣子（含 spec、線上版本、待處理的刪除申請） |
+| `app_status` · `app_logs` | k3s 實況、每個 Pod 最後幾行 log（`previous` 看當掉的那次） |
+| `app_deployments` · `app_deployment` · `app_revisions` | 部署紀錄 / 單筆（部署後輪詢這個）/ 版本 |
+| `app_create` · `app_update` | 建立（不部署）/ 改說明或**下一次部署**的 spec（整份取代） |
+| `app_deploy` · `app_rollback` | 部署 image / 回滾。立刻回 `PENDING` 的部署，用 `app_deployment` 輪詢 |
+| `app_runs` · `app_run` · `app_run_start` · `app_run_rerun` | 排程工作的執行紀錄、單筆（含 log）、立刻跑、重跑 |
+| `app_pause_schedule` · `app_resume_schedule` | 暫停 / 恢復排程 |
+| `app_secrets` | 機密的**名稱**與誰在用，沒有值 |
+| `app_request_delete` | **申請**刪除，不會刪任何東西 |
+
+- 規則和 REST 完全一樣：流程都在 `apps/api/services/application_ops.py`，REST 路由與 MCP 工具共用。
+- 稽核欄位（部署、執行的 `actor`）記成 `mcp:<key 名稱>`；Console 顯示「MCP：<key 名稱>」。
+- 錯誤一樣是 `isError`，內容 `<code>: <message> {details}`，例 `VALIDATION_ERROR: apps/x:v1 does not exist in the registry {'field': 'image_ref', 'reason': 'NOT_FOUND'}`。
+- 工具名稱沒有 `__`，不會和 Agent 的 `{agent}__{entrypoint}` 撞名。
+
+**刻意做不到的事**
+- **刪除**：`app_request_delete` 只建一筆申請（`application_delete_requests`），Application 照常跑。人在 Console 的 Applications 頁（或詳細頁）按「同意刪除」才真的刪，按「拒絕」或 **24 小時**沒處理就作廢。同一個 Application 同時只有一筆待處理的申請，AI 重複申請拿回同一筆。同意 / 拒絕的 REST（`/v1/application-delete-requests/…`）要管理者憑證，MCP key 打不進去（`401`），所以 AI 沒辦法自己同意。
+- **機密的值**：讀不到、也寫不了；AI 只能在 spec 的 `secrets` 引用名稱，值由人在 Console 填。
+- MCP key、registry 憑證、Agent 的管理：沒有工具。
+- 這些限制只管 MCP key。管理者 token 本身什麼都能做（含直接刪除），只給人和 CI，不要給 AI。
+
+實測（2026-12-07）：
+- 沒開權限的 key：`tools/list` 沒有任何 `app_*`；開了的有 19 個；勾了 Agent 又開權限的 key 兩種都有。關掉權限後再呼叫 → `Unknown tool`。
+- 整段只靠 MCP：建立 worker → 部署（輪詢到 `SUCCEEDED`，`actor = mcp:test-manage`）→ 狀態、log → 改 spec 再部署 → 回滾 → 版本清單；排程工作立刻跑、讀 log、暫停 / 恢復。
+- 錯誤：不存在的 app、名稱格式錯、worker 帶 `port`、對 worker 跑 `app_run_start`、registry 裡沒有的 image，都回看得懂的 `isError`。
+- 刪除申請：申請後 app 照跑；重複申請拿回同一筆；用 MCP key 打同意 → `401`；拒絕後再同意 → `409`；過期後同意 → `409` 且清單顯示 `EXPIRED`；新申請按同意 → DB 與 k3s 都收乾淨。Console 列表頁與詳細頁的申請卡片實際按過。
+- 原本的 REST 端點（清單、狀態、log、部署紀錄、版本、機密、執行、回滾、刪除）行為不變。
