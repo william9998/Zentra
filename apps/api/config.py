@@ -234,3 +234,27 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+#: 正式環境（ZENTRA_ENV=production，deploy/install.sh 產生的 .env）少了這些就拒絕啟動，不默默不上鎖。
+_REQUIRED_IN_PRODUCTION = {
+    "app": (("admin_token", "ZENTRA_ADMIN_TOKEN", "without it /v1 is open to anyone who can reach port 8000"),
+            ("secret_key", "ZENTRA_SECRET_KEY", "agent keys and secrets cannot be stored"),
+            ("apps_secret_key", "ZENTRA_APPS_SECRET_KEY", "application secrets cannot be stored")),
+    "worker": (("apps_secret_key", "ZENTRA_APPS_SECRET_KEY", "application secrets cannot be read"),),
+}
+
+
+def check_production(settings: "Settings", role: str) -> None:
+    """ZENTRA_ENV=production 時檢查必要的金鑰；缺了就拋錯讓行程結束（log 寫明缺哪個、怎麼補）。"""
+    if settings.zentra_env != "production":
+        return
+    missing = [f"{env} ({why})" for field, env, why in _REQUIRED_IN_PRODUCTION[role]
+               if not getattr(settings, field)]
+    if "@" in settings.database_url and settings.database_url.split("@")[0].endswith(":zentra"):
+        missing.append("POSTGRES_PASSWORD / DATABASE_URL (still the default password 'zentra')")
+    if missing:
+        raise RuntimeError(
+            "ZENTRA_ENV=production but these are not set: " + "; ".join(missing)
+            + ". Run deploy/install.sh (it generates them into .env) or set them in .env, then "
+            "docker compose up -d")

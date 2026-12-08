@@ -5,7 +5,7 @@ from fastapi.exceptions import RequestValidationError
 from redis.asyncio import Redis
 
 from apps.api import db
-from apps.api.config import get_settings
+from apps.api.config import check_production, get_settings
 from apps.api.errors import ZentraError, internal_error_handler, validation_error_handler, zentra_error_handler
 from apps.api.auth import AdminAuthMiddleware
 from apps.api.routers import (
@@ -16,8 +16,12 @@ from apps.api.services import work
 from apps.api.mcp import mount_mcp
 from apps.api.portsplit import PortSplitMiddleware
 from apps.api.static import mount_console
+from apps.api.version import version
 
 settings = get_settings()
+
+
+check_production(settings, "app")
 
 
 @asynccontextmanager
@@ -73,4 +77,4 @@ mount_mcp(app)
 
 @app.get("/healthz", include_in_schema=False)
 async def healthz() -> dict:
-    return {"status": "ok"}
+    return {"status": "ok", "version": version()}

@@ -18,7 +18,20 @@ as Claude or ChatGPT can call.
 Internal tool · single tenant · trusted code only · one host running `docker compose` with five services
 (`postgres` · `redis` · `registry` · `app` · `worker`) · the console is plain HTML/CSS/JS with no build step.
 
-## Run it
+## Install, upgrade, back up
+
+On a Linux server (Ubuntu 22.04 / 24.04, with Docker, git, python3, curl):
+
+```bash
+deploy/install.sh --domain apps.example.com --backup-daily   # generates .env with random keys, starts everything, sets up k3s
+deploy/upgrade.sh                                            # backs up first, then moves to the latest version tag
+deploy/backup.sh                                             # database, image registry, application volumes, .env
+deploy/restore.sh backups/zentra-<time>                      # same machine or a new one
+```
+
+See [`deploy/README.md`](deploy/README.md). The version is in [`VERSION`](VERSION) and on `/healthz`.
+
+## Run it (development)
 
 ```bash
 docker build -t zentra/agent-base:1.0 -f docker/agent-base.Dockerfile .   # agent base image
@@ -112,7 +125,20 @@ Rules and `ctx` features: [`specs/agent.md`](specs/agent.md).
 
 內部工具 · 單租戶 · 只跑信任的程式碼 · 一台主機 `docker compose` 跑五個服務 · Console 原生 HTML/CSS/JS 無建置。
 
-### 啟動
+### 安裝、升級、備份
+
+Linux 主機（Ubuntu 22.04 / 24.04，要有 Docker、git、python3、curl）：
+
+```bash
+deploy/install.sh --domain apps.example.com --backup-daily   # 產生 .env（亂數金鑰）、啟動全部、架 k3s
+deploy/upgrade.sh                                            # 先備份，再升到最新的版本標記
+deploy/backup.sh                                             # 資料庫、image 倉庫、Application 硬碟、.env
+deploy/restore.sh backups/zentra-<時間>                       # 同一台或新的一台
+```
+
+說明見 [`deploy/README.md`](deploy/README.md)。版本在 [`VERSION`](VERSION)，`/healthz` 也看得到。
+
+### 啟動（開發）
 
 ```bash
 docker build -t zentra/agent-base:1.0 -f docker/agent-base.Dockerfile .   # Agent 的 base image

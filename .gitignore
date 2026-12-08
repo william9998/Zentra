@@ -58,3 +58,4 @@ CLAUDE.md
 
 # 監控主機讀 k3s 數字的唯讀憑證（deploy/k3s/up.sh 產生）
 monitoring/server/k3s/
+backups/

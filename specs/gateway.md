@@ -13,6 +13,8 @@
 `/v1` 是平台的管理介面（沒設 `ZENTRA_ADMIN_TOKEN` 時甚至沒有認證），所以容器不能碰到它：k3s 模式 NetworkPolicy 只放 `8001`；Docker 模式容器和 app 在同一個沙盒網段，
 從 `SANDBOX_SUBNET` 連進 `8000` 的請求一律 404。`/internal/*` 主機上連得到，所以每條路由仍必須驗 token。
 
+`/healthz` 不用認證，回 `{"status": "ok", "version": "0.3.0"}`（版本來自 repo 根目錄的 `VERSION`；`deploy/upgrade.sh` 用它確認換版成功）。
+
 ```
 容器（沒有金鑰）                 Gateway（app）
   ctx.llm()        ──run token──▶ 換上真金鑰 → 打 LLM 供應商

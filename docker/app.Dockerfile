@@ -5,6 +5,7 @@ WORKDIR /srv
 ENV UV_PROJECT_ENVIRONMENT=/usr/local PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 
 COPY pyproject.toml ./
+COPY VERSION ./VERSION
 RUN uv pip install --system -r pyproject.toml
 
 COPY apps/__init__.py ./apps/__init__.py
