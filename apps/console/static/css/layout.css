@@ -40,6 +40,13 @@
   white-space: nowrap;
 }
 
+.shell-version {
+  margin-top: auto;
+  padding: 0 var(--space-2);
+}
+
+.shell--collapsed .shell-version { display: none; }
+
 .nav {
   display: flex;
   flex-direction: column;

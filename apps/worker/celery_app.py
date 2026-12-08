@@ -1,7 +1,7 @@
 from celery import Celery
-from celery.signals import worker_process_init
+from celery.signals import worker_init, worker_process_init
 
-from apps.api.config import get_settings
+from apps.api.config import check_production, get_settings
 
 _settings = get_settings()
 
@@ -87,3 +87,9 @@ def _discard_inherited_db_connection(**_kwargs: object) -> None:
     from apps.worker.db import reset_connection
 
     reset_connection()
+
+
+@worker_init.connect
+def _check_production(**_kwargs: object) -> None:
+    """正式環境少了金鑰就不啟動（apps/api/config.py `check_production`）。api 也 import 這個檔，所以掛在 worker 啟動時。"""
+    check_production(_settings, "worker")

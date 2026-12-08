@@ -43,6 +43,7 @@ const FRAME = `
         <span>Runs</span>
       </a>
     </nav>
+    <p class="shell-version text-xs text-secondary" data-shell-version></p>
   </aside>
   <div class="shell-main">
     <header class="topbar">
@@ -66,6 +67,19 @@ const ADMIN_PAGES = ['/console/agents', '/console/mcp', '/console/access', '/con
  * 依登入的人調整外框：右上角顯示是誰（點了到「我的帳號」）；一般使用者藏起管理者才能用的頁面，
  * 直接打開那些網址就帶去 Applications。查不到就什麼都不改（API 自己會擋、401 會導去登入）。
  */
+// 平台版本（VERSION，deploy/README.md〈升級〉）。/healthz 不用登入；拿不到就不顯示。
+async function showVersion(shell) {
+  try {
+    const response = await fetch('/healthz', { credentials: 'same-origin' });
+    const body = await response.json();
+    if (typeof body.version === 'string') {
+      shell.querySelector('[data-shell-version]').textContent = 'Zentra ' + body.version;
+    }
+  } catch (_) {
+    // 版本只是資訊
+  }
+}
+
 async function applySession(shell) {
   let session;
   try {
@@ -201,6 +215,7 @@ export function mount(root, props = {}) {
   markActive();
   setBreadcrumb(props.breadcrumb);
   applySession(shell);
+  showVersion(shell);
 
   return {
     setBreadcrumb,

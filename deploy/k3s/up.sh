@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 建立（或啟動）開發用 k3s：Lima VM `zentra-k3s` + KEDA + Zentra 的 namespace / 權限 / 網路規則，
+# 建立（或啟動）k3s：macOS 是開發用的 Lima VM `zentra-k3s`；Linux 直接裝在主機上（正式環境）。再加上 KEDA + Zentra 的 namespace / 權限 / 網路規則，
 # 並產生 worker 用的 kubeconfig（deploy/k3s/kubeconfig.worker，已 gitignore）。
 #
 #   deploy/k3s/up.sh          重跑沒關係，每一步都是冪等的
@@ -10,23 +10,47 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 VM=zentra-k3s
 KEDA_VERSION=2.16.1
+#: 和 lima.yaml 的版本一致。
+K3S_VERSION="v1.31.4+k3s1"
 
-if ! limactl list -q | grep -qx "$VM"; then
-  limactl create --name "$VM" --tty=false "$HERE/lima.yaml"
-elif ! grep -q "hostPort: 18080" "$HOME/.lima/$VM/lima.yaml" || ! grep -q "hostPort: 10250" "$HOME/.lima/$VM/lima.yaml"; then
-  # 這台 VM 建立時還沒有 Application 的入口（18080）或監控要的 kubelet（10250）。
-  # 轉出的 port 只能關機改設定，所以重開一次。和 lima.yaml 的 portForwards 保持一致。
-  echo "adding forwarded ports to $VM (restarts the VM once)"
-  limactl stop "$VM" >/dev/null 2>&1 || true
-  limactl edit "$VM" --tty=false --set '.portForwards = [
-    {"guestPort": 16443, "hostIP": "127.0.0.1", "hostPort": 16443},
-    {"guestPort": 18080, "hostIP": "127.0.0.1", "hostPort": 18080},
-    {"guestPort": 10250, "hostIP": "127.0.0.1", "hostPort": 10250},
-    {"guestPortRange": [1, 65535], "ignore": true}]'
+if [ "$(uname -s)" = Linux ]; then
+  # ── 正式環境：Linux 主機，k3s 直接裝在主機上（deploy/README.md）─────────────────
+  # compose 和 k3s 在同一台：節點直接拉 127.0.0.1:6000 的 image；worker 從容器用
+  # host.docker.internal（compose 的 extra_hosts）連 k3s API。
+  SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
+  $SUDO mkdir -p /etc/rancher/k3s
+  printf 'mirrors:\n  "localhost:6000":\n    endpoint:\n      - "http://127.0.0.1:6000"\n' \
+    | $SUDO tee /etc/rancher/k3s/registries.yaml >/dev/null
+  if ! command -v k3s >/dev/null 2>&1; then
+    curl -sfL https://get.k3s.io | $SUDO INSTALL_K3S_VERSION="$K3S_VERSION" INSTALL_K3S_EXEC="server \
+      --write-kubeconfig-mode 600 \
+      --https-listen-port 16443 \
+      --tls-san host.docker.internal --tls-san 127.0.0.1 \
+      --disable traefik --disable servicelb \
+      --kubelet-arg=pod-max-pids=256" sh -
+  fi
+  # k3s 的管理者憑證只有 root 讀得到；複製一份給跑安裝的人（只有他讀得到），之後的腳本用它（deploy/lib.sh）。
+  until $SUDO test -s /etc/rancher/k3s/k3s.yaml; do sleep 2; done
+  mkdir -p "$HOME/.kube"
+  $SUDO install -m 600 -o "$(id -u)" -g "$(id -g)" /etc/rancher/k3s/k3s.yaml "$HOME/.kube/zentra-admin.yaml"
+  export KUBECONFIG="$HOME/.kube/zentra-admin.yaml"
+else
+  if ! limactl list -q | grep -qx "$VM"; then
+    limactl create --name "$VM" --tty=false "$HERE/lima.yaml"
+  elif ! grep -q "hostPort: 18080" "$HOME/.lima/$VM/lima.yaml" || ! grep -q "hostPort: 10250" "$HOME/.lima/$VM/lima.yaml"; then
+    # 這台 VM 建立時還沒有 Application 的入口（18080）或監控要的 kubelet（10250）。
+    # 轉出的 port 只能關機改設定，所以重開一次。和 lima.yaml 的 portForwards 保持一致。
+    echo "adding forwarded ports to $VM (restarts the VM once)"
+    limactl stop "$VM" >/dev/null 2>&1 || true
+    limactl edit "$VM" --tty=false --set '.portForwards = [
+      {"guestPort": 16443, "hostIP": "127.0.0.1", "hostPort": 16443},
+      {"guestPort": 18080, "hostIP": "127.0.0.1", "hostPort": 18080},
+      {"guestPort": 10250, "hostIP": "127.0.0.1", "hostPort": 10250},
+      {"guestPortRange": [1, 65535], "ignore": true}]'
+  fi
+  limactl start "$VM" >/dev/null 2>&1 || limactl start "$VM"
+  export KUBECONFIG="$HOME/.lima/$VM/copied-from-guest/kubeconfig.yaml"
 fi
-limactl start "$VM" >/dev/null 2>&1 || limactl start "$VM"
-
-export KUBECONFIG="$HOME/.lima/$VM/copied-from-guest/kubeconfig.yaml"
 until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 2; done
 kubectl wait --for=condition=Ready node --all --timeout=180s
 

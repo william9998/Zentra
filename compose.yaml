@@ -12,7 +12,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-zentra}
     volumes:
       - pgdata:/var/lib/postgresql/data
-    ports: ["5432:5432"]
+    # 只有本機連得到（除錯、備份用 docker compose exec）。開到 0.0.0.0 等於讓整個網路試密碼。
+    ports: ["127.0.0.1:5432:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-zentra}"]
       interval: 3s
@@ -23,7 +24,9 @@ services:
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "no"]
-    ports: ["6379:6379"]
+    # 只有本機連得到：Redis 沒有密碼。開發用的 Lima VM 從 192.168.5.2 看到的就是主機的 127.0.0.1，
+    # 所以 k3s 的 netguard 照樣拿它當「應該被擋」的探測對象（K3S_ISOLATION_PROBE）。
+    ports: ["127.0.0.1:6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
@@ -186,6 +189,8 @@ services:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
       app: { condition: service_healthy }
+    # Linux 主機上 k3s 直接裝在主機：worker 從容器裡用 host.docker.internal 連 k3s API（Docker Desktop 本來就有這個名字）。
+    extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       # 只有 worker 掛 docker.sock —— 它要動態建沙盒。app 不准掛。
       # ⚠️ 能操作 docker.sock 等同主機 root，這個風險在 v0.2 是常駐的（架構文件 §9）

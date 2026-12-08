@@ -1,7 +1,8 @@
 # 開發用 k3s（`SANDBOX_DRIVER=k3s`）
 
 agent 容器改由 k3s 管：健康檢查、重啟、擴縮（KEDA，0 到 N）、清理。平台本身仍用 `docker compose` 起。
-開發環境是一台 Lima VM `zentra-k3s`；正式環境換成 Linux 主機上的 k3s，manifests 照用。
+開發環境（macOS）是一台 Lima VM `zentra-k3s`；正式環境（Linux）`up.sh` 把 k3s 直接裝在主機上，manifests 照用，
+管理者 kubeconfig 複製到 `~/.kube/zentra-admin.yaml`（只有跑安裝的人讀得到）。一般由 `deploy/install.sh` 呼叫（`deploy/README.md`）。
 
 ```bash
 deploy/k3s/up.sh                                                   # 建立或啟動，重跑沒關係
