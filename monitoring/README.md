@@ -42,7 +42,7 @@
 │
 └─ k3s（Application）────── deploy/k3s/manifests/50-monitoring.yaml
     kubelet            :10250  每個容器的 CPU / 記憶體（唯讀憑證）
-    k3s API            :16443  經它轉：kube-state-metrics（重啟、OOM、專案上限）、Traefik（每個 app 的請求與 5xx）
+    k3s API            :16443  （Mac 開發 VM 轉到主機的 26443）經它轉：kube-state-metrics（重啟、OOM、專案上限）、Traefik（每個 app 的請求與 5xx）
     alloy                      把 Application 的 log「推」到監控主機的 Loki（唯一反方向的一條）
 ```
 
@@ -242,10 +242,34 @@ k3s 的三個目標要用唯讀憑證：在 k3s 那邊跑 `deploy/k3s/up.sh`（�
 這組憑證只能讀數字（kubelet 的 `/metrics/*` 與兩個指定的 Service），讀不到 Pod、Secret、log。
 
 Loki（`:3100`）是 k3s **推**過來的：`env.example` 的 `LOKI_BIND` 改成監控主機的內網 IP，
-再把 `deploy/k3s/manifests/50-monitoring.yaml` 的 ConfigMap `alloy-target` 改成 `http://<監控主機 IP>:3100/loki/api/v1/push`，
-`kubectl apply` 後 `kubectl -n zentra-monitoring rollout restart deploy/alloy`。
+在 k3s 那台用 `LOKI_PUSH_URL=http://<監控主機 IP>:3100/loki/api/v1/push deploy/k3s/up.sh` 設定一次（存在 ConfigMap `alloy-target`，之後重跑 `up.sh`、升級都沿用）。
 
 平台的 `.env` 設 `PROMETHEUS_URL=http://<監控主機 IP>:9090`（Console / CLI / MCP 的「用量與流量」用）。
+
+### B-4b. 監控和平台在同一台 Linux 主機（小規模）
+
+`deploy/install.sh` 裝好的單機也可以把監控放同一台，B-1、B-2 照做，B-4 改成：
+
+```bash
+cd monitoring/server
+cp env.example .env       # 填 GRAFANA_ADMIN_PASSWORD，並改兩行：
+#   PROMETHEUS_BIND=172.17.0.1     平台的 app 從容器經 host.docker.internal（= Docker 的 172.17.0.1）問 Prometheus；
+#                                  綁 127.0.0.1 它連不到，綁 0.0.0.0 會對外公開（Prometheus 沒有登入）
+#   LOKI_BIND=<主機 IP>             k3s 的 alloy 從 Pod 推 log 過來（deploy/k3s/up.sh 在 Linux 預設就推到 <主機 IP>:3100）
+vi prometheus/prometheus.yml
+#   node 的目標 host.docker.internal:9112 → host.docker.internal:9100
+#   k3s-cadvisor 的 server_name → 節點名（kubectl get nodes）
+#   k3s-kube-state-metrics、k3s-traefik 的目標 host.docker.internal:26443 → host.docker.internal:16443（26443 是 Mac 開發 VM 的）
+#   其他 host.docker.internal 不用改
+docker compose up -d
+```
+
+平台的 `.env` 加 `PROMETHEUS_URL=http://host.docker.internal:9090`，`docker compose up -d app`。
+Application 連不到這些 port：`APPS_EGRESS_DENY_CIDRS` 本來就擋主機 IP 與 Docker 的 `172.16.0.0/12`。
+exporter（9100、8081、9121、9187）在主機上是對外的 port，用防火牆擋掉外面（B-5）。
+
+實測（2026-12-08，Ubuntu 24.04 VM 模擬單機）：9 個目標全部 up；Application 打 10% 的 5xx，
+Console 的「用量與流量」與 Prometheus 告警都看得到；Loki 收得到 Application 的 log。
 
 ### B-5. 防火牆（一定要做）
 

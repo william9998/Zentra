@@ -3,7 +3,7 @@
 #
 #   deploy/upgrade.sh [VERSION] [--no-backup]
 #
-#   VERSION     要升到的版本標記（例 v0.4.0）。省略 = 最新的版本標記；還沒有任何標記就是 origin/main 的最新版
+#   VERSION     要升到的版本標記（例 v0.4.0、v0.5.0-rc.1）。省略 = 最新的正式版標記；還沒有任何標記就是 origin/main 的最新版
 #   --no-backup 不先備份（不建議）
 #
 # 1. 先備份（backups/zentra-<時間>）
@@ -24,7 +24,7 @@ while [ $# -gt 0 ]; do
 done
 [ -f "$ENV_FILE" ] || die "no .env: is Zentra installed here? (deploy/install.sh)"
 [ -z "$(git status --porcelain --untracked-files=no)" ] \
-  || die "this checkout has local changes (git status); commit or stash them first, the upgrade would mix them in"
+  || die "this checkout has local changes (git status), e.g. an edited monitoring/server/prometheus/prometheus.yml: git stash, upgrade, then git stash pop"
 
 before_ref="$(git rev-parse HEAD)"
 before_version="$(cat VERSION 2>/dev/null || echo unknown)"
@@ -38,7 +38,8 @@ fi
 log "fetching the new version"
 git fetch --quiet --tags origin
 if [ -z "$TARGET" ]; then
-  TARGET="$(git tag -l 'v*' --sort=-v:refname | head -n1)"
+  # 只挑正式版（v1.2.3）：測試版（v1.2.3-rc.1）要指名。git 的版本排序會把 v1.2.3-rc.1 排在 v1.2.3 後面。
+  TARGET="$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
 fi
 if [ -n "$TARGET" ]; then
   git rev-parse -q --verify "$TARGET^{commit}" >/dev/null || die "no version $TARGET (git tag -l 'v*')"

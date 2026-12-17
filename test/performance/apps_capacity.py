@@ -2,7 +2,7 @@
 
     cd test/performance
     export ZENTRA_TOKEN=…                # 管理者 token（.env 的 ZENTRA_ADMIN_TOKEN）
-    export KUBECONFIG=~/.lima/zentra-k3s/copied-from-guest/kubeconfig.yaml   # 量節點用（kubectl top）
+    export KUBECONFIG=~/.kube/zentra-admin.yaml   # 量節點用（kubectl top）
     .venv/bin/python apps_capacity.py density --batch 10 --max 150
     .venv/bin/python apps_capacity.py target --replicas 2      # B 的受測 app（cap-web），再用 apps_locustfile.py 打
     .venv/bin/python apps_capacity.py deploys --count 10

@@ -159,7 +159,7 @@ Prometheus 本來就 15 秒才收一次資料，所以**已修**：同一個 app
 ```bash
 cd test/performance
 export ZENTRA_TOKEN=…   # 管理者 token
-export KUBECONFIG=~/.lima/zentra-k3s/copied-from-guest/kubeconfig.yaml
+export KUBECONFIG=~/.kube/zentra-admin.yaml
 .venv/bin/python apps_capacity.py density --batch 10 --max 150
 .venv/bin/python apps_capacity.py target --replicas 3
 .venv/bin/locust -f apps_locustfile.py --headless --processes 4 -u 200 -r 200 -t 30s \

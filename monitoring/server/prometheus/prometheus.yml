@@ -95,7 +95,7 @@ scrape_configs:
     authorization: { credentials_file: /etc/k3s/token }
     tls_config: { ca_file: /etc/k3s/ca.crt }
     static_configs:
-      - targets: ["host.docker.internal:16443"]   # 正式：<k3s API 位址>:<port>
+      - targets: ["host.docker.internal:26443"]   # Mac 開發 VM 轉出來的；Linux 同一台主機：16443；正式：<k3s API 位址>:16443
         labels: { server: k3s }
     metric_relabel_configs:
       - source_labels: [namespace]
@@ -111,7 +111,7 @@ scrape_configs:
     authorization: { credentials_file: /etc/k3s/token }
     tls_config: { ca_file: /etc/k3s/ca.crt }
     static_configs:
-      - targets: ["host.docker.internal:16443"]   # 正式：<k3s API 位址>:<port>
+      - targets: ["host.docker.internal:26443"]   # Mac 開發 VM 轉出來的；Linux 同一台主機：16443；正式：<k3s API 位址>:16443
         labels: { server: k3s }
     metric_relabel_configs:
       - source_labels: [service]

@@ -49,10 +49,9 @@ fernet_key() { python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.
 project_name() { compose config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])'; }
 volume_exists() { docker volume inspect "$(project_name)_$1" >/dev/null 2>&1; }
 
-# k3s 的管理者 kubeconfig：Linux 是 up.sh 複製給跑安裝的人的那份；macOS 是 Lima VM 的。
+# k3s 的管理者 kubeconfig：up.sh 給跑安裝的人的那份（macOS 的 port 已換成主機上的 26443）。
 kubeconfig_admin() {
-  if [ "$OS" = Linux ]; then echo "$HOME/.kube/zentra-admin.yaml"
-  else echo "$HOME/.lima/zentra-k3s/copied-from-guest/kubeconfig.yaml"; fi
+  echo "$HOME/.kube/zentra-admin.yaml"   # deploy/k3s/up.sh 產生（Linux 與 macOS 同一個位置）
 }
 k3s_configured() { [ -n "$(env_get ZENTRA_KUBECONFIG_FILE)" ] && [ -s "$(kubeconfig_admin)" ]; }
 kube() { KUBECONFIG="$(kubeconfig_admin)" kubectl "$@"; }

@@ -269,7 +269,7 @@ api 沒有 kubeconfig，這兩個端點請 worker 去讀 k3s 並等它回來（�
 
 **執行紀錄**（`application_runs`）：每次執行一筆，觸發方式 `SCHEDULE` / `MANUAL` / `RERUN`、版本、開始與結束時間、結果。
 - 狀態：`PENDING`（登記了、還沒交給 k3s）→ `RUNNING` → `SUCCEEDED` / `FAILED`（`apps/api/enums.py::JobRunStatus`）。
-- 失敗的 `reason`：`Error`（結束代碼不是 0，`exit_code` 有值）· `OOMKilled`（記憶體用完）· `DeadlineExceeded`（超過 `timeout_seconds`）· `ImagePullBackOff` 等拉不到 image / 容器設定錯（不等到 timeout，立刻判失敗並停掉）· `NetworkIsolation`（netguard 確認不了隔離）· `Disappeared`（k3s 裡的 Job 被手動刪掉）。
+- 失敗的 `reason`：`Error`（結束代碼不是 0，`exit_code` 有值）· `OOMKilled`（記憶體用完。cgroup v2 的主機上 k3s 偶爾把它回報成 `Error` + `exit_code` 137，這時 `message` 會提示「多半是記憶體」）· `DeadlineExceeded`（超過 `timeout_seconds`）· `ImagePullBackOff` 等拉不到 image / 容器設定錯（不等到 timeout，立刻判失敗並停掉）· `NetworkIsolation`（netguard 確認不了隔離）· `Disappeared`（k3s 裡的 Job 被手動刪掉）。
 - **log 最後 64 KB 存進資料庫**（`log_truncated` 表示前面截掉了）。k3s 的 Job 平台記完結果就刪，DB 是長期紀錄。跑的期間每 10 秒存一份快照：超時被停掉時 k3s 會立刻刪掉容器，這時留下的是最後一份快照（最多少最後 10 秒）。還在跑時也可以看 `GET …/logs`。
 - 每個 Application 只留最近 100 筆。
 - worker 每 10 秒同步一次，所以紀錄最多晚 10 秒出現、結束。

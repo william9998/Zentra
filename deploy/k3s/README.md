@@ -2,18 +2,18 @@
 
 agent 容器改由 k3s 管：健康檢查、重啟、擴縮（KEDA，0 到 N）、清理。平台本身仍用 `docker compose` 起。
 開發環境（macOS）是一台 Lima VM `zentra-k3s`；正式環境（Linux）`up.sh` 把 k3s 直接裝在主機上，manifests 照用，
-管理者 kubeconfig 複製到 `~/.kube/zentra-admin.yaml`（只有跑安裝的人讀得到）。一般由 `deploy/install.sh` 呼叫（`deploy/README.md`）。
+兩邊的管理者 kubeconfig 都在 `~/.kube/zentra-admin.yaml`（只有跑安裝的人讀得到）。一般由 `deploy/install.sh` 呼叫（`deploy/README.md`）。
 
 ```bash
 deploy/k3s/up.sh                                                   # 建立或啟動，重跑沒關係
-export KUBECONFIG=~/.lima/zentra-k3s/copied-from-guest/kubeconfig.yaml   # 管理者
+export KUBECONFIG=~/.kube/zentra-admin.yaml                       # 管理者（up.sh 產生）
 kubectl -n zentra-agents get pods
 limactl stop zentra-k3s                                            # 關機
 ```
 
 | 檔案 | 內容 |
 |---|---|
-| `lima.yaml` | VM：k3s `v1.31.4+k3s1`、API 在主機 `127.0.0.1:16443`、每個 Pod 最多 256 個行程、`localhost:6000` 導到主機的 registry |
+| `lima.yaml` | VM：k3s `v1.31.4+k3s1`、API 在 VM 裡是 `16443`、轉到主機 `127.0.0.1:26443`（Mac 上 16443 有別的專案在用）、每個 Pod 最多 256 個行程、`localhost:6000` 導到主機的 registry |
 | `manifests/00-namespace.yaml` | `zentra-agents`，Pod Security `restricted`（擋 root、特權、提權） |
 | `manifests/10-rbac.yaml` | worker 的身分，權限只到 `zentra-agents` |
 | `manifests/20-network.yaml` | 全部拒絕，只准連出到 `192.168.5.2:8001`（app 的容器入口，只有 `/internal/*`） |

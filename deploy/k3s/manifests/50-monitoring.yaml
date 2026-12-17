@@ -213,16 +213,7 @@ roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: zentra-
 subjects:
 - { kind: ServiceAccount, name: alloy, namespace: zentra-monitoring }
 ---
-# Loki 在哪：開發用 Lima 時，VM 看主機是 host.lima.internal（監控主機的 compose 把 Loki 發布在主機的 :3100）。
-# 正式環境改成監控主機的 IP，再 `kubectl -n zentra-monitoring rollout restart deploy/alloy`。
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: alloy-target
-  namespace: zentra-monitoring
-data:
-  LOKI_PUSH_URL: http://host.lima.internal:3100/loki/api/v1/push
----
+# Loki 在哪（ConfigMap alloy-target）由 deploy/k3s/up.sh 寫：每台機器不同，放在這裡的話每次升級都會被蓋回去。
 apiVersion: v1
 kind: ConfigMap
 metadata:

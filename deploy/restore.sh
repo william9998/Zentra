@@ -78,7 +78,16 @@ compose run --rm --no-deps -T --entrypoint sh registry \
   -c 'rm -rf /var/lib/registry/* && tar -C /var/lib/registry -xf -' < "$SRC/registry.tar"
 compose up -d --wait registry
 log "restoring the database"
-compose exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --exit-on-error' \
+# 先建回其他資料庫帳號（例 監控的 zentra_monitor），db.dump 裡有授權給它們的 GRANT。
+# 舊的備份沒有 roles.sql → 不還原授權（--no-privileges），監控帳號照 monitoring/README.md B-1 重建。
+privileges=""
+if [ -s "$SRC/roles.sql" ]; then
+  compose exec -T postgres sh -c 'psql -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=0' < "$SRC/roles.sql" >/dev/null 2>&1 || true
+elif [ ! -f "$SRC/roles.sql" ]; then
+  privileges="--no-privileges"
+  warn "this backup has no roles.sql (older version): other database accounts and their grants are not restored"
+fi
+compose exec -T postgres sh -c "pg_restore -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" --no-owner $privileges --exit-on-error" \
   < "$SRC/db.dump"
 log "migrating the database (the backup may be from an older version)"
 migrate

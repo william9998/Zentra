@@ -7,13 +7,14 @@
 
 | port | 服務 | 誰連 |
 |---|---|---|
-| `8000` | `/v1`、`/mcp`、Console、`/healthz` | 人、外部程式。**不收 `/internal/*`** |
+| `8000` | `/v1`、`/mcp`、Console、`/healthz`、`/tls-ask` | 人、外部程式。**不收 `/internal/*`** |
 | `8001` | `/internal/*`、`/healthz` | 容器、registry 通知。**不收 `/v1`**；主機上只綁 `127.0.0.1` |
 
 `/v1` 是平台的管理介面（沒設 `ZENTRA_ADMIN_TOKEN` 時甚至沒有認證），所以容器不能碰到它：k3s 模式 NetworkPolicy 只放 `8001`；Docker 模式容器和 app 在同一個沙盒網段，
 從 `SANDBOX_SUBNET` 連進 `8000` 的請求一律 404。`/internal/*` 主機上連得到，所以每條路由仍必須驗 token。
 
 `/healthz` 不用認證，回 `{"status": "ok", "version": "0.3.0"}`（版本來自 repo 根目錄的 `VERSION`；`deploy/upgrade.sh` 用它確認換版成功）。
+`/tls-ask?domain=<host>` 不用認證，給前面的 Caddy 申請憑證前問（`deploy/caddy/`）：`<名稱>.<APPS_DOMAIN>` 是存在、有網址的 Application（api / mcp / agent）回 `200`，其他 `404`。名稱本來就能從網址試出來，不多透露。
 
 ```
 容器（沒有金鑰）                 Gateway（app）

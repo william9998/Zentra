@@ -10,7 +10,7 @@ macOS 是開發環境：k3s 在 Lima VM 裡（`deploy/k3s/`），腳本一樣能
 | `deploy/backup.sh` | 備份成一個資料夾 |
 | `deploy/restore.sh DIR` | 從備份還原（同一台或新的一台） |
 
-共用的小工具在 `deploy/lib.sh`。
+共用的小工具在 `deploy/lib.sh`。前面放 Caddy 拿 HTTPS 的設定在 `deploy/caddy/`（〈HTTPS〉）。
 
 ## 安裝
 
@@ -36,6 +36,8 @@ deploy/install.sh --domain apps.example.com --backup-daily
 4. 架 k3s（`deploy/k3s/up.sh`）並把 worker 接上；Linux 上另外寫入跟著機器走的設定（見下面）。
 5. 印出 Console 網址與管理者 token。用 token 登入 → 存取 → 邀請自己當管理者 → 之後用 email 登入。
 
+**重開機**：5 個服務都是 `restart: unless-stopped`、k3s 是系統服務，主機重開後全部自己起來（實測約 2 分鐘，含開機）；Application 在平台起來之前就已經在回應。
+
 **正式環境的保護**（`ZENTRA_ENV=production`）：缺管理者 token、加密金鑰，或資料庫還是預設密碼 → app / worker 拒絕啟動，log 寫明缺什麼（`apps/api/config.py` 的 `check_production`）。
 PostgreSQL（5432）、Redis（6379）、內建 registry（6000）、容器入口（8001）只綁 `127.0.0.1`；對外只有 `8000`（Console、`/v1`、`/mcp`）和 Application 的入口 `18080`。
 
@@ -48,17 +50,38 @@ PostgreSQL（5432）、Redis（6379）、內建 registry（6000）、容器入�
 
 **防火牆**：Ubuntu 的 `ufw` 開著時，要放行 `8000`、`18080`，以及 Docker 網段連主機的 `16443`（worker 連 k3s API）：
 `sudo ufw allow 8000/tcp && sudo ufw allow 18080/tcp && sudo ufw allow from 172.16.0.0/12 to any port 16443 proto tcp`。
-要 HTTPS 或 80 / 443：在前面放一台反向代理（Caddy、nginx），把 `*.D` 轉到 `18080`、Console 轉到 `8000`，並設 `APPS_PUBLIC_SCHEME=https`、`APPS_PUBLIC_PORT=0`。
+要 HTTPS 或 80 / 443：見下面〈HTTPS〉。
+
+## HTTPS
+
+在前面放 Caddy（`deploy/caddy/`），對外只開 80 / 443，憑證自動向 Let's Encrypt 申請、自動續：
+
+```bash
+cd deploy/caddy
+CONSOLE_HOST=zentra.example.com APPS_DOMAIN=apps.example.com ACME_EMAIL=ops@example.com docker compose up -d
+```
+
+- DNS：`zentra.example.com` 與 `*.apps.example.com` 都指到這台；`APPS_DOMAIN` 和平台 `.env` 的一樣。
+  **Console 的網址不要放在 `APPS_DOMAIN` 底下**（例 `zentra.apps.example.com`）：Caddy 會把它算進 Application 那一區，拿不到憑證。
+- 平台的 `.env` 設 `APPS_PUBLIC_SCHEME=https`、`APPS_PUBLIC_PORT=0`，`docker compose up -d`：Console 顯示的網址才是 `https://<名稱>.apps.example.com`。
+- Application 一個名稱一張憑證，**第一次有人連的時候才申請**（多等 1～3 秒）。申請前 Caddy 先問平台 `GET /tls-ask?domain=…`：
+  只有存在、有網址的 Application（api / mcp / agent）回 200，亂取的名字不申請，不會撞到 Let's Encrypt 的申請上限。
+- 防火牆：開 80、443；`8000`、`18080` 改成不對外（Caddy 從本機連）。
+- 萬用憑證（`*.apps.example.com` 一張）要 DNS 驗證，各家 DNS 做法不同，範例沒用；需要時改 Caddyfile 並換成含 DNS 外掛的 Caddy。
+
+實測（2026-12-08，VM、沒有公開網域，改用 Caddy 自己的 CA，其他設定相同）：Console、`/v1`、Application 都走 https；
+`http://` 自動轉 `https://`；不存在的名稱、排程工作拿不到憑證；Console 顯示的網址是 https。**向 Let's Encrypt 申請正式憑證待真機驗證。**
+
 
 ## 升級
 
 ```bash
-deploy/upgrade.sh            # 升到最新的版本標記（還沒有標記就是 origin/main 的最新版）
-deploy/upgrade.sh v0.4.0     # 升到指定版本
+deploy/upgrade.sh            # 升到最新的正式版標記（還沒有標記就是 origin/main 的最新版）
+deploy/upgrade.sh v0.4.0     # 升到指定版本（測試版 v0.5.0-rc.1 要指名，省略時不會挑到）
 ```
 
 1. 先備份到 `backups/zentra-<時間>-before-upgrade`（`--no-backup` 可以跳過，不建議）。
-2. `git fetch`，換到那個版本。工作目錄有沒提交的修改就停下來。
+2. `git fetch`，換到那個版本。工作目錄有沒提交的修改就停下來：例如照 `monitoring/README.md` 改過的 `prometheus.yml`，先 `git stash`，升級完 `git stash pop`。
 3. 建新 image → **用新 image 先跑資料庫遷移** → 換上新版的 app、worker。
 4. 有用 k3s 就重跑 `deploy/k3s/up.sh`（新的權限、manifests）。
 5. 確認 `/healthz` 的版本是新的。任何一步失敗都會印出退回的方法：`git checkout <原本的版本>` + `deploy/restore.sh <剛剛的備份> --yes`。
@@ -81,6 +104,7 @@ deploy/restore.sh backups/zentra-20261208-031500
 |---|---|
 | `env` | `.env`：加密金鑰、資料庫密碼、管理者 token。**金鑰掉了，存著的機密就永遠解不開** |
 | `db.dump` | PostgreSQL（`pg_dump -Fc`）：Agent、Application、帳號、紀錄 |
+| `roles.sql` | 平台以外的資料庫帳號（例 監控用的 `zentra_monitor`）與密碼雜湊：`db.dump` 裡有授權給它們，還原時先建回來。舊的備份沒有這個檔 → 還原時略過這些授權 |
 | `registry.tar` | 平台內建的 image 倉庫（Agent 與 Application 的 image）。只有資料庫沒有它，還原後拉不到 image |
 | `volumes/<app>.tar` | 每個 Application 的硬碟（`/data`，`specs/application.md`〈硬碟〉） |
 | `info.json` | 版本、時間、內容 |

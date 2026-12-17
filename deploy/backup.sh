@@ -41,6 +41,10 @@ cp "$ENV_FILE" "$DEST/env"
 
 log "database"
 compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$DEST/db.dump"
+# 其他資料庫帳號（例 監控的 zentra_monitor，monitoring/README.md）不在 pg_dump 裡，但 db.dump 有授權給它們的 GRANT：
+# 另存一份（含密碼雜湊），還原時先建回來。平台自己的帳號還原時本來就有，不存。
+compose exec -T postgres sh -c 'pg_dumpall -U "$POSTGRES_USER" --roles-only' \
+  | grep -E '^(CREATE|ALTER) ROLE|^GRANT ' | grep -vE "ROLE \"?$(env_get POSTGRES_USER)\"?( |;)" > "$DEST/roles.sql" || true
 
 log "image registry"
 compose exec -T registry tar -C /var/lib/registry -cf - . > "$DEST/registry.tar"
@@ -72,7 +76,7 @@ python3 - "$DEST/info.json" "$version" "$started" "$(git rev-parse --short HEAD 
 import json, sys
 path, version, started, commit, *volumes = sys.argv[1:]
 json.dump({"format": 1, "version": version, "commit": commit, "created_at": started,
-           "files": ["env", "db.dump", "registry.tar"] + [f"volumes/{name}.tar" for name in volumes],
+           "files": ["env", "db.dump", "roles.sql", "registry.tar"] + [f"volumes/{name}.tar" for name in volumes],
            "volumes": volumes}, open(path, "w"), indent=2)
 EOF
 (cd "$DEST" && find . -type f ! -name SHA256SUMS | sort | while read -r f; do sha256 "$f"; done > SHA256SUMS)

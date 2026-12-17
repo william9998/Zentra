@@ -15,11 +15,12 @@ mounts: []
 containerd:
   system: false
   user: false
-# 主機上已有別的 k3s VM 占用 6443，這台用 16443。改了這裡，既有的 VM 要關機改設定才生效（up.sh 會補上缺的轉送）。
+# k3s API：VM 裡是 16443（和 Linux 主機一樣），轉到 Mac 的 26443。Mac 上 6443、16443 都有別的專案在用。
+# 改了這裡，既有的 VM 要關機改設定才生效（up.sh 會自己做），也要改 up.sh 的 API_PORT。
 portForwards:
 - guestPort: 16443
   hostIP: 127.0.0.1
-  hostPort: 16443
+  hostPort: 26443
 # Application 的入口（Traefik，manifests/40-ingress.yaml）。只轉到主機的 loopback。
 - guestPort: 18080
   hostIP: 127.0.0.1

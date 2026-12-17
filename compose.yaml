@@ -5,6 +5,7 @@ name: zentra
 
 services:
   postgres:
+    restart: unless-stopped   # 主機重開機後自己起來（deploy/README.md）
     image: pgvector/pgvector:pg16          # 擴充先備著，MVP 不用（SPEC §6）
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-zentra}
@@ -22,6 +23,7 @@ services:
     networks: [zentra-net]                 # 絕對不要接 zentra-sandbox-net
 
   redis:
+    restart: unless-stopped   # 主機重開機後自己起來（deploy/README.md）
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "no"]
     # 只有本機連得到：Redis 沒有密碼。開發用的 Lima VM 從 192.168.5.2 看到的就是主機的 127.0.0.1，
@@ -41,6 +43,7 @@ services:
   # 主要 client 是主機上的 Docker daemon（pull）與使用者的 CLI（push），都走 loopback；
   # app 收通知時會回頭查 tag，worker 刪版本時會刪 manifest。app / worker 不 depends_on 它。
   registry:
+    restart: unless-stopped   # 主機重開機後自己起來（deploy/README.md）
     image: registry:2                      # 上游原版，不要自己 build 或換基底
     volumes:
       - ./docker/registry-config.yml:/etc/docker/registry/config.yml:ro
@@ -77,6 +80,7 @@ services:
   # 原始碼仍在 apps/api/：那個目錄放的是 HTTP 層本身，改叫 apps/app 只會讓
   # `apps.app.main:app` 更難讀，而且要動每一個 import。目錄名與服務名刻意脫鉤。
   app:
+    restart: unless-stopped   # 主機重開機後自己起來（deploy/README.md）
     build: { context: ., dockerfile: docker/app.Dockerfile }
     # 多個行程：app 是所有 HTTP 的入口（REST、MCP、Console、容器的 Gateway 呼叫），
     # 單一行程最多吃滿一顆 CPU。長輸入壓測時它是瓶頸（容器反而閒著）。
@@ -141,8 +145,11 @@ services:
       retries: 20
     # app 是唯一同時接兩個網段的服務 —— 它是沙盒對外的唯一的橋（SPEC §5）
     networks: [zentra-net, zentra-sandbox-net]
+    # Linux 主機上 Prometheus 和平台同一台時，app 用 host.docker.internal 問它（PROMETHEUS_URL；Docker Desktop 本來就有這個名字）。
+    extra_hosts: ["host.docker.internal:host-gateway"]
 
   worker:
+    restart: unless-stopped   # 主機重開機後自己起來（deploy/README.md）
     build: { context: ., dockerfile: docker/worker.Dockerfile }
     # 兩個 Celery 行程（apps/worker/start.sh）：main 吃 q.run、q.build，帶 -B（embedded beat，驅動閒置容器回收，
     # ZEN-015；schedule 檔寫到 /tmp，因為工作目錄在 image 裡是唯讀的；單 worker 才能這樣掛，見 celery_app.py）；

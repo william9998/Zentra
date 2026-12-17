@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.exceptions import RequestValidationError
 from redis.asyncio import Redis
 
@@ -78,3 +78,21 @@ mount_mcp(app)
 @app.get("/healthz", include_in_schema=False)
 async def healthz() -> dict:
     return {"status": "ok", "version": version()}
+
+
+@app.get("/tls-ask", include_in_schema=False)
+async def tls_ask(domain: str = "") -> Response:
+    """前面的 Caddy 申請 HTTPS 憑證前先問這裡（deploy/caddy/Caddyfile）：`<名稱>.<APPS_DOMAIN>` 是有網址的
+    Application 才回 200，其他一律 404 —— 不然任何人連一個亂取的名字，這台就會去申請憑證，很快撞到申請上限。
+    不用認證：名稱本來就能從網址試出來，這裡不多透露什麼。"""
+    suffix = "." + settings.apps_domain.lower()
+    host = domain.lower().rstrip(".")
+    name = host[: -len(suffix)] if host.endswith(suffix) else ""
+    if name and "." not in name:
+        async with db.pool().acquire() as conn:
+            found = await conn.fetchval(
+                "SELECT 1 FROM applications WHERE name = $1 AND type IN ('api', 'mcp', 'agent') AND deleting_at IS NULL",
+                name)
+        if found:
+            return Response(status_code=200)
+    return Response(status_code=404)

@@ -1,0 +1,26 @@
+# 在平台前面放 Caddy，對外只開 80 / 443，自動拿 HTTPS 憑證（deploy/README.md〈HTTPS〉）。
+#
+#   CONSOLE_HOST  Console、/v1、/mcp 的網址，例 zentra.example.com（DNS 指到這台）
+#   APPS_DOMAIN   和平台 .env 的 APPS_DOMAIN 一樣，例 apps.example.com（DNS：*.apps.example.com 指到這台）
+#   ACME_EMAIL    憑證快到期又續不了時，Let's Encrypt 寄信通知的信箱
+#
+# Application 的憑證一個名稱一張，第一次有人連 <名稱>.APPS_DOMAIN 時才申請；申請前先問平台的 /tls-ask，
+# 不是有網址的 Application 就不申請（不然任何人連亂取的名字，這台就會一直去申請、撞到 Let's Encrypt 的上限）。
+# 萬用憑證（*.apps.example.com）要用 DNS 驗證，各家 DNS 的做法不同，所以這裡不用。
+{
+	email {$ACME_EMAIL}
+	on_demand_tls {
+		ask http://127.0.0.1:8000/tls-ask
+	}
+}
+
+{$CONSOLE_HOST} {
+	reverse_proxy 127.0.0.1:8000
+}
+
+*.{$APPS_DOMAIN} {
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:18080
+}

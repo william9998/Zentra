@@ -649,8 +649,12 @@ class K3sAppsDriver:
                     return {"status": "FAILED", "exit_code": exit_code, "reason": "DeadlineExceeded",
                             "message": f"ran longer than timeout_seconds ({limit}) and was stopped"}
                 reason = container_reason or condition.reason or "Failed"
+                # cgroup v2 上 k3s 偶爾把記憶體爆掉回報成 Error / 137（OOM 事件比結束事件晚到）：137 = 被 SIGKILL，
+                # 最常見就是記憶體，所以照樣提示，但 reason 不改（不確定的事不寫成確定）。
                 message = ("the container ran out of memory (raise spec.resources.memory)"
                            if reason == "OOMKilled" else
+                           "exited with code 137: it was killed, most likely because it ran out of memory "
+                           "(raise spec.resources.memory)" if exit_code == 137 else
                            f"exited with code {exit_code}" if exit_code is not None else condition.message)
                 return {"status": "FAILED", "exit_code": exit_code, "reason": reason, "message": message}
         if last is not None:

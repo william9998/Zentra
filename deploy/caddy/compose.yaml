@@ -1,0 +1,23 @@
+# 前面的 Caddy（deploy/caddy/Caddyfile）。用主機網路：直接連 127.0.0.1 的 8000 / 18080，並占用主機的 80 / 443。
+#
+#   cd deploy/caddy
+#   CONSOLE_HOST=zentra.example.com APPS_DOMAIN=apps.example.com ACME_EMAIL=ops@example.com docker compose up -d
+#
+# 平台的 .env 同時改：APPS_PUBLIC_SCHEME=https、APPS_PUBLIC_PORT=0（Console 顯示的網址才對），再 docker compose up -d。
+services:
+  caddy:
+    image: caddy:2.11
+    network_mode: host
+    environment:
+      CONSOLE_HOST: ${CONSOLE_HOST:?CONSOLE_HOST is required}
+      APPS_DOMAIN: ${APPS_DOMAIN:?APPS_DOMAIN is required}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data       # 憑證與帳號，刪掉會重新申請
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:
